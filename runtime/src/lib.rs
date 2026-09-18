@@ -2,6 +2,8 @@ use std::fs::OpenOptions;
 use std::io::{self, BufWriter, Write};
 use std::{env, sync::LazyLock};
 
+mod runtime;
+
 // TODO: Logging can be expensive. If performance becomes an issue, try
 // skipping backtraces, buffering logs, using cheaper JSON serialization,
 // or skipping hot paths.
