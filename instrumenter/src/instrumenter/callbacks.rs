@@ -1,6 +1,7 @@
 use super::file_loader::VirtualFileLoader;
+use super::rewriter::OffsetRewriter;
 use rustc_driver::{Callbacks, Compilation};
-use rustc_interface::{interface::Compiler, Config};
+use rustc_interface::{DEFAULT_QUERY_PROVIDERS, interface::Compiler, Config};
 use rustc_middle::ty::TyCtxt;
 use rustc_span::def_id::LocalDefId;
 
@@ -11,13 +12,13 @@ impl rustc_driver::Callbacks for PassthroughCallbacks {}
 pub struct MirRewriterCallbacks;
 
 impl MirRewriterCallbacks {
-    const REWRITTEN_MIR: for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> &'tcx rustc_middle::mir::Body<'tcx> = |_tcx, _def| {
-        // let mut body = (DEFAULT_QUERY_PROVIDERS.optimized_mir)(tcx, def).clone();
+    const REWRITTEN_MIR: for<'tcx> fn(TyCtxt<'tcx>, LocalDefId) -> &'tcx rustc_middle::mir::Body<'tcx> = |tcx, def| {
+        let mut body = (DEFAULT_QUERY_PROVIDERS.optimized_mir)(tcx, def).clone();
+        
+        let rewriter = OffsetRewriter::new(tcx);
+        rewriter.run(tcx, &mut body);
 
-        // TODO:
-        todo!();
-
-        // tcx.arena.alloc(body)
+        tcx.arena.alloc(body)
     };
 }
 
