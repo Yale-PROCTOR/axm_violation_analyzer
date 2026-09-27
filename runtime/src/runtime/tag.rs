@@ -1,4 +1,5 @@
-use std::fmt;
+use super::target::{Target, Site};
+use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub(super) struct TagId(u32);
@@ -15,18 +16,10 @@ impl TagId {
     }
 }
 
-impl fmt::Display for TagId {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "tag#{}", self.0)
-    }
-}
-
-#[derive(Default)]
 pub(super) struct Tag {
-    pub(super) target: String,
+    pub(super) target: Target,
     pub(super) parent: Option<TagId>,
-    pub(super) created_at: String,
-    pub(super) invby: Option<(TagId, String)>,
+    pub(super) invby: Option<(TagId, Arc<Site>)>,
 }
 
 impl Tag {
@@ -34,7 +27,7 @@ impl Tag {
         self.invby.is_none()
     }
 
-    pub(super) fn invalidate(&mut self, tag_id: TagId, site: String) {
+    pub(super) fn invalidate(&mut self, tag_id: TagId, site: Arc<Site>) {
         self.invby = Some((tag_id, site));
     }
 }

@@ -12,30 +12,37 @@ use runtime::engine::Engine;
 static ENGINE: LazyLock<Mutex<Engine>> =
     LazyLock::new(|| Mutex::new(Engine::new()));
 
-#[rustc_diagnostic_item = "axm_addr_of"]
-pub fn addr_of(dst: String, loc: String, site: String) {
-    ENGINE.lock().unwrap().addr_of(dst, loc, site);
+macro_rules! define_hook {
+    ($name:ident; $( $var:ident ),+ $(,)?) => {
+        #[track_caller]
+        #[rustc_diagnostic_item = concat!("axm_", stringify!($name))]
+        pub fn $name(
+            $( $var: (u64, u64, u32, &'static str) ),+
+        ) {
+            let location = ::std::panic::Location::caller();
+            let site = $crate::runtime::target::Site::get_site(location);
+
+            $(
+                let (hi, lo, local, name) = $var;
+                let $var = $crate::runtime::target::NamedTarget {
+                    name,
+                    target: $crate::runtime::target::Target {
+                        local: $crate::runtime::target::Local { def_path_hash: (hi, lo), local },
+                        metadata: None,
+                    }
+                };
+            )+
+
+            $crate::ENGINE.lock().unwrap().$name($( $var, )+ ::std::sync::Arc::new(site) );
+        }
+    };
 }
 
-#[rustc_diagnostic_item = "axm_ptr_copy"]
-pub fn ptr_copy(dst: String, src: String, site: String) {
-    ENGINE.lock().unwrap().ptr_copy(dst, src, site);
-}
-
-#[rustc_diagnostic_item = "axm_read"]
-pub fn read(var: String, site: String) {
-    ENGINE.lock().unwrap().read(var, site);
-}
-
-#[rustc_diagnostic_item = "axm_write"]
-pub fn write(var: String, site: String) {
-    ENGINE.lock().unwrap().write(var, site);
-}
-
-#[rustc_diagnostic_item = "axm_direct_write"]
-pub fn direct_write(loc: String, site: String) {
-    ENGINE.lock().unwrap().direct_write(loc, site);
-}
+define_hook!(addr_of; dst, loc);
+define_hook!(ptr_copy; dst, src);
+define_hook!(read; var);
+define_hook!(write; var);
+define_hook!(direct_write; loc);
 
 // TODO: Logging can be expensive. If performance becomes an issue, try
 // skipping backtraces, buffering logs, using cheaper JSON serialization,
