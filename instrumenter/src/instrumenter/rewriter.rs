@@ -1,10 +1,10 @@
+use super::hooks::HookInjector;
 use rustc_middle::mir::{
     BasicBlock, BinOp, Body, LocalDecls, Operand, Rvalue, Statement, StatementKind,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
 use rustc_span::Symbol;
-
 
 pub struct OffsetRewriter {
     addr_of: DefId,
@@ -40,7 +40,7 @@ impl OffsetRewriter {
             }
         }
 
-        // TODO: inject hooks at sites
+        HookInjector::inject(tcx, body, &sites);
     }
 
     fn classify_statement<'tcx>(&self, tcx: TyCtxt<'tcx>, local_decls: &LocalDecls<'tcx>, stmt: &Statement<'tcx>) -> Option<DefId> {
