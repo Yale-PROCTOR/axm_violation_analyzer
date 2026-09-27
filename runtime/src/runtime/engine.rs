@@ -21,6 +21,10 @@ impl Engine {
     pub fn flush_violations(&mut self) -> Vec<Violation> {
         std::mem::take(&mut self.violations)
     }
+
+    pub fn get_tag(&self, tag_id: TagId) -> &Tag {
+        &self.tags[&tag_id]
+    }
 }
 
 impl Engine {

@@ -2,12 +2,13 @@
 #![allow(internal_features)]
 #![feature(rustc_attrs)]
 
-use std::fs::OpenOptions;
-use std::io::{self, BufWriter, Write};
-use std::{env, sync::{Mutex, LazyLock}};
+use std::sync::{Mutex, LazyLock};
 
 mod runtime;
 use runtime::engine::Engine;
+
+mod logger;
+use logger::Logger;
 
 static ENGINE: LazyLock<Mutex<Engine>> =
     LazyLock::new(|| Mutex::new(Engine::new()));
@@ -33,7 +34,9 @@ macro_rules! define_hook {
                 };
             )+
 
-            $crate::ENGINE.lock().unwrap().$name($( $var, )+ ::std::sync::Arc::new(site) );
+            let mut engine = $crate::ENGINE.lock().unwrap();
+            engine.$name($( $var, )+ ::std::sync::Arc::new(site));
+            log_violations(&mut *engine);
         }
     };
 }
@@ -44,27 +47,12 @@ define_hook!(read; var);
 define_hook!(write; var);
 define_hook!(direct_write; loc);
 
-// TODO: Logging can be expensive. If performance becomes an issue, try
-// skipping backtraces, buffering logs, using cheaper JSON serialization,
-// or skipping hot paths.
-
-static _LOG_FILE: LazyLock<String> = LazyLock::new(|| {
-    env::var("ANALYZER_LOG_FILE")
-        .unwrap_or_else(|_| "AXM_ANALYSIS.jsonl".into())
-});
-
-fn _write_log(info: ()) -> io::Result<()> {
-    let log_file = _LOG_FILE.as_str();
-
-    let file = OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(log_file)?;
-
-    let mut writer = BufWriter::new(file);
-
-    serde_json::to_writer(&mut writer, &info)?;
-    writer.write_all(b"\n")?;
-
-    Ok(())
+fn log_violations(engine: &mut Engine) {
+    let violations = engine.flush_violations();
+    if !violations.is_empty() {
+        let logger = Logger::new(engine);
+        for violation in &violations {
+            logger.log_violation(violation);
+        }
+    }
 }

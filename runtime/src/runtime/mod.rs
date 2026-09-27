@@ -1,5 +1,4 @@
-mod tag;
-mod violation;
-
+pub mod tag;
+pub mod violation;
 pub mod target;
 pub mod engine;

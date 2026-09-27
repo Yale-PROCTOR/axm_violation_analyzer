@@ -3,11 +3,11 @@ use super::target::Site;
 use std::sync::Arc;
 
 pub struct Violation {
-    tag_id: TagId,
-    access: ActionKind,
-    site: Arc<Site>,
-    by_tag: TagId,
-    by_site: Arc<Site>,
+    pub tag_id: TagId,
+    pub access: ActionKind,
+    pub site: Arc<Site>,
+    pub by_tag: TagId,
+    pub by_site: Arc<Site>,
 }
 
 impl Violation {
@@ -18,7 +18,7 @@ impl Violation {
     }
 }
 
-pub(super) enum ActionKind {
+pub enum ActionKind {
     Read,
     Write,
 }

@@ -2,13 +2,9 @@ use super::target::{Target, Site};
 use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
-pub(super) struct TagId(u32);
+pub struct TagId(u32);
 
 impl TagId {
-    pub(super) fn new() -> Self {
-        Self(0)
-    }
-    
     pub(super) fn next(&mut self) -> Self {
         let current = *self;
         self.0 += 1;
@@ -16,8 +12,8 @@ impl TagId {
     }
 }
 
-pub(super) struct Tag {
-    pub(super) target: Target,
+pub struct Tag {
+    pub target: Target,
     pub(super) parent: Option<TagId>,
     pub(super) invby: Option<(TagId, Arc<Site>)>,
 }
