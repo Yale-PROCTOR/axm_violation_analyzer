@@ -69,6 +69,11 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 }
 
                 match rvalue {
+                    // p = &raw const x, p = &raw mut x
+                    Rvalue::RawPtr(_, referent) => {
+                        vec![HookSite::new(self.addr_of, vec![place.local, referent.local], span)]
+                    }
+
                     // p = &x, p = &mut x
                     Rvalue::Ref(_, _, referent) => {
                         vec![HookSite::new(self.addr_of, vec![place.local, referent.local], span)]
