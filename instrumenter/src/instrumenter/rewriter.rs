@@ -55,7 +55,17 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
 
                 // *p = x 
                 if place.is_indirect() {
-                    return vec![HookSite::new(self.write, vec![place.local], span)];
+                    let mut sites = Vec::new();
+
+                    // *p = *q
+                    if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) = rvalue {
+                        if src.is_indirect() {
+                            sites.push(HookSite::new(self.read, vec![src.local], span));
+                        }
+                    }
+
+                    sites.push(HookSite::new(self.write, vec![place.local], span));
+                    return sites;
                 }
 
                 match rvalue {
@@ -68,6 +78,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
                         vec![
                             HookSite::new(self.read, vec![src.local], span),
+                            HookSite::new(self.direct_write, vec![place.local], span)
                         ]
                     }
 
