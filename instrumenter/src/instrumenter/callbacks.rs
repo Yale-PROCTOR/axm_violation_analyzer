@@ -25,6 +25,7 @@ impl MirRewriterCallbacks {
 
 impl Callbacks for MirRewriterCallbacks {
     fn config(&mut self, config: &mut Config) {
+        config.opts.unstable_opts.mir_opt_level = Some(0);
         config.file_loader = Some(Box::new(VirtualFileLoader {}));
         config.override_queries = Some(|_session, queries| {
             queries.optimized_mir = Self::REWRITTEN_MIR;
