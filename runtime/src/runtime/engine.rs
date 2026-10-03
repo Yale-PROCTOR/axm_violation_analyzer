@@ -23,10 +23,11 @@ impl Engine {
     }
 
     // Get a target from a given TagId, used for logging
-    // O(n) over shadow (possibly optimize in the future)
+    // O(n) over all targets (shadow + roots) (possibly optimize in the future)
     pub fn get_target(&self, tag_id: TagId) -> Option<&Target> {
         self.shadow
             .iter()
+            .chain(self.roots.iter())
             .find(|&(_, &shadow_id)| shadow_id == tag_id)
             .map(|(target, _)| target)
     }
