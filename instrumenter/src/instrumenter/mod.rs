@@ -1,5 +1,6 @@
 mod callbacks;
 mod file_loader;
+mod hook_sites;
 mod hooks;
 mod rewriter;
 

@@ -1,3 +1,4 @@
+use super::hook_sites::{HookSites, HookSite};
 use rustc_middle::mir::interpret::Allocation;
 use rustc_middle::mir::{
     AggregateKind, BasicBlock, BasicBlockData, Body, CallSource, Const, ConstOperand, ConstValue,
@@ -5,76 +6,84 @@ use rustc_middle::mir::{
     Terminator, TerminatorKind, UnwindAction, VarDebugInfoContents,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_span::def_id::DefId;
 use rustc_span::Span;
 use rustc_abi::FieldIdx;
 use rustc_index::IndexVec;
 use rustc_span::source_map::Spanned;
 
-pub struct HookInjector;
+pub(super) struct HookInjector<'tcx, 'a> {
+    tcx: TyCtxt<'tcx>,
+    body: &'a mut Body<'tcx>,
+}
 
-impl HookInjector {
-    pub fn inject<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, sites: &[(BasicBlock, DefId, Vec<Local>)]) {
-        let enclosing_def_id = body.source.def_id();
+impl<'tcx, 'a> HookInjector<'tcx, 'a> {
+    pub(super) fn new(tcx: TyCtxt<'tcx>, body: &'a mut Body<'tcx>) -> Self {
+        Self { tcx, body }
+    }
 
-        for (bb_idx, hook_def_id, locals) in sites.iter().rev() {
-            let bb_data = std::mem::replace(&mut body.basic_blocks_mut()[*bb_idx], BasicBlockData::new(None, false));
-            let new_bb_idx = body.basic_blocks_mut().push(bb_data);
-            let hook_bb = Self::generate_hook(tcx, body, enclosing_def_id, *hook_def_id, locals, new_bb_idx);
-            body.basic_blocks_mut()[*bb_idx] = hook_bb;
+    pub(super) fn inject(&mut self, sites: HookSites) {
+        for (bb_idx, site) in sites.into_iter().rev() {
+            let bb_data = std::mem::replace(
+                &mut self.body.basic_blocks_mut()[bb_idx], 
+                BasicBlockData::new(None, false)
+            );
+            let new_bb_idx = self.body.basic_blocks_mut().push(bb_data);
+            let hook_bb = self.generate_hook(site, new_bb_idx);
+            self.body.basic_blocks_mut()[bb_idx] = hook_bb;
         }
     }
 
-    fn generate_hook<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, enclosing_def_id: DefId, def_id: DefId, locals: &[Local], target: BasicBlock) -> BasicBlockData<'tcx> {
-        let span = body.span;
+    fn generate_hook(&mut self, site: HookSite, target: BasicBlock) -> BasicBlockData<'tcx> {
+        let span = site.span();
         let mut statements = Vec::new();
 
-        let args: Vec<Spanned<Operand<'tcx>>> = locals
-            .iter()
+        let args: Vec<Spanned<Operand<'tcx>>> = site.args().iter()
             .map(|&local| {
-                let operand = Self::identity_operand(tcx, body, &mut statements, enclosing_def_id, local, span);
+                let operand = self.identity_operand(&mut statements, local, span);
                 Spanned { node: operand, span }
             })
             .collect();
 
-        let ret_local = body.local_decls.push(LocalDecl::new(tcx.types.unit, span));
+        let ret_local = self.body.local_decls.push(LocalDecl::new(self.tcx.types.unit, span));
         let destination = Place::from(ret_local);
-        let func = Operand::function_handle(tcx, def_id, [], span);
+        let func = Operand::function_handle(self.tcx, site.hook_fn(), [], span);
 
-        let mut bb_data = BasicBlockData::new(
-            Some(Terminator {
-                source_info: SourceInfo::outermost(span),
-                kind: TerminatorKind::Call {
-                    func,
-                    args: args.into(),
-                    destination,
-                    target: Some(target),
-                    unwind: UnwindAction::Continue,
-                    call_source: CallSource::Misc,
-                    fn_span: span,
-                },
-            }),
-            false,
-        );
-        bb_data.statements = statements;
-        bb_data
+        BasicBlockData {
+            statements,
+            terminator: 
+                Some(Terminator {
+                    source_info: SourceInfo::outermost(span),
+                    kind: TerminatorKind::Call {
+                        func,
+                        args: args.into(),
+                        destination,
+                        target: Some(target),
+                        unwind: UnwindAction::Continue,
+                        call_source: CallSource::Misc,
+                        fn_span: span,
+                    },
+                }),
+            is_cleanup: false,
+        }
     }
 
-    fn identity_operand<'tcx>(tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>, statements: &mut Vec<Statement<'tcx>>, enclosing_def_id: DefId, local: Local, span: Span) -> Operand<'tcx> {
-        let (hi, lo) = Self::def_path_hash_parts(tcx, enclosing_def_id);
-        let name = Self::local_name(body, local);
+    fn identity_operand(&mut self, statements: &mut Vec<Statement<'tcx>>, local: Local, span: Span) -> Operand<'tcx> {
+        let tcx = self.tcx;
+        
+        let (hi, lo) = self.def_path_hash_parts();
+        let name = self.local_name(local);
 
         let tuple_ty = Ty::new_tup(
             tcx,
             &[tcx.types.u64, tcx.types.u64, tcx.types.u32, Ty::new_static_str(tcx)],
         );
-        let tmp = body.local_decls.push(LocalDecl::new(tuple_ty, span));
+        let tmp = self.body.local_decls.push(LocalDecl::new(tuple_ty, span));
 
         let fields: IndexVec<FieldIdx, Operand<'tcx>> = [
-            Self::uint_operand(tcx, tcx.types.u64, hi as u128),
-            Self::uint_operand(tcx, tcx.types.u64, lo as u128),
-            Self::uint_operand(tcx, tcx.types.u32, local.as_u32() as u128),
-            Self::str_operand(tcx, name),
+            self.uint_operand(tcx.types.u64, hi as u128),
+            self.uint_operand(tcx.types.u64, lo as u128),
+            self.uint_operand(tcx.types.u32, local.as_u32() as u128),
+            self.str_operand(name),
         ]
         .into_iter()
         .collect();
@@ -90,13 +99,14 @@ impl HookInjector {
         Operand::Move(Place::from(tmp))
     }
 
-    fn def_path_hash_parts(tcx: TyCtxt<'_>, def_id: DefId) -> (u64, u64) {
-        let (a, b) = tcx.def_path_hash(def_id).0.split();
+    fn def_path_hash_parts(&self) -> (u64, u64) {
+        let enclosing_def_id = self.body.source.def_id();
+        let (a, b) = self.tcx.def_path_hash(enclosing_def_id).0.split();
         (a.as_u64(), b.as_u64())
     }
 
-    fn local_name(body: &Body<'_>, local: Local) -> &'static str {
-        body.var_debug_info
+    fn local_name(&self, local: Local) -> &'static str {
+        self.body.var_debug_info
             .iter()
             .find_map(|vdi| match vdi.value {
                 VarDebugInfoContents::Place(p) if p.local == local && p.projection.is_empty() => {
@@ -107,25 +117,25 @@ impl HookInjector {
             .unwrap_or("<temp>")
     }
 
-    fn str_operand<'tcx>(tcx: TyCtxt<'tcx>, s: &str) -> Operand<'tcx> {
+    fn str_operand(&self, s: &str) -> Operand<'tcx> {
         let alloc = Allocation::from_bytes_byte_aligned_immutable(s.as_bytes(), ());
-        let alloc_id = tcx.reserve_and_set_memory_alloc(tcx.mk_const_alloc(alloc));
+        let alloc_id = self.tcx.reserve_and_set_memory_alloc(self.tcx.mk_const_alloc(alloc));
         let val = ConstValue::Slice {
-            data: tcx.global_alloc(alloc_id).unwrap_memory(),
+            data: self.tcx.global_alloc(alloc_id).unwrap_memory(),
             meta: s.len() as u64,
         };
         Operand::Constant(Box::new(ConstOperand {
             span: rustc_span::DUMMY_SP,
             user_ty: None,
-            const_: Const::Val(val, Ty::new_static_str(tcx)),
+            const_: Const::Val(val, Ty::new_static_str(self.tcx)),
         }))
     }
 
-    fn uint_operand<'tcx>(tcx: TyCtxt<'tcx>, ty: Ty<'tcx>, v: u128) -> Operand<'tcx> {
+    fn uint_operand(&self, ty: Ty<'tcx>, v: u128) -> Operand<'tcx> {
         Operand::Constant(Box::new(ConstOperand {
             span: rustc_span::DUMMY_SP,
             user_ty: None,
-            const_: Const::from_bits(tcx, v, ty::TypingEnv::fully_monomorphized(), ty),
+            const_: Const::from_bits(self.tcx, v, ty::TypingEnv::fully_monomorphized(), ty),
         }))
     }
 }

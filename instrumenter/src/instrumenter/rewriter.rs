@@ -1,12 +1,14 @@
-use super::hooks::HookInjector;
+use super::hook_sites::{HookSites, HookSite};
 use rustc_middle::mir::{
-    BasicBlock, BinOp, Body, Local, LocalDecls, Operand, Rvalue, Statement, StatementKind,
+    BinOp, Body, Operand, Rvalue, Statement, StatementKind,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
 use rustc_span::Symbol;
 
-pub struct OffsetRewriter {
+pub struct OffsetRewriter<'tcx, 'a> {
+    tcx: TyCtxt<'tcx>,
+    body: &'a mut Body<'tcx>,
     addr_of: DefId,
     ptr_copy: DefId,
     read: DefId,
@@ -14,13 +16,15 @@ pub struct OffsetRewriter {
     direct_write: DefId,
 }
 
-impl OffsetRewriter {
-    pub fn new(tcx: TyCtxt<'_>) -> Self {
+impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
+    pub fn new(tcx: TyCtxt<'tcx>, body: &'a mut Body<'tcx>) -> Self {
         let resolve = |name: &str| {
             tcx.get_diagnostic_item(Symbol::intern(name)).unwrap()
         };
         
         Self {
+            tcx,
+            body,
             addr_of: resolve("axm_addr_of"),
             ptr_copy: resolve("axm_ptr_copy"),
             read: resolve("axm_read"),
@@ -29,66 +33,76 @@ impl OffsetRewriter {
         }
     }
 
-    pub fn run<'tcx>(&self, tcx: TyCtxt<'tcx>, body: &mut Body<'tcx>) {
-        let mut sites: Vec<(BasicBlock, DefId, Vec<Local>)> = Vec::new();
+    pub fn run(&self) -> HookSites {
+        let mut sites = HookSites::new();
 
-        for (bb_idx, data) in body.basic_blocks.iter_enumerated() {
+        for (bb_idx, data) in self.body.basic_blocks.iter_enumerated() {
             for stmt in &data.statements {
-                if let Some((hook_def_id, locals)) = self.classify_statement(tcx, &body.local_decls, stmt) {
-                    sites.push((bb_idx, hook_def_id, locals));
-                }
+                sites.push(bb_idx, self.classify_statement(stmt));
             }
         }
-
-        HookInjector::inject(tcx, body, &sites);
+        
+        sites
     }
 
-    fn classify_statement<'tcx>(&self, tcx: TyCtxt<'tcx>, local_decls: &LocalDecls<'tcx>, stmt: &Statement<'tcx>) -> Option<(DefId, Vec<Local>)> {
+    fn classify_statement(&self, stmt: &Statement<'tcx>) -> Vec<HookSite> {
+        let local_decls = &self.body.local_decls;
+        let span = stmt.source_info.span;
+        
         match &stmt.kind {
             StatementKind::Assign(assign) => {
                 let (place, rvalue) = &**assign;
 
-                // *p = x
+                // *p = x 
                 if place.is_indirect() {
-                    return Some((self.write, vec![place.local]));
+                    return vec![HookSite::new(self.write, vec![place.local], span)];
                 }
 
                 match rvalue {
                     // p = &x, p = &mut x
-                    Rvalue::Ref(_, _, referent) => 
-                        Some((self.addr_of, vec![place.local, referent.local])),
+                    Rvalue::Ref(_, _, referent) => {
+                        vec![HookSite::new(self.addr_of, vec![place.local, referent.local], span)]
+                    }
 
                     // x = *p
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
-                        Some((self.read, vec![place.local, src.local]))
+                        vec![
+                            HookSite::new(self.read, vec![src.local], span),
+                        ]
                     }
 
                     // p = q
                     Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
-                        if Self::is_ptr_like(src.ty(local_decls, tcx).ty) =>
+                        if Self::is_ptr_like(src.ty(local_decls, self.tcx).ty) =>
                     {
-                        Some((self.ptr_copy, vec![place.local, src.local]))
+                        vec![HookSite::new(self.ptr_copy, vec![place.local, src.local], span)]
                     }
 
                     // p = q.offset(i)
                     Rvalue::BinaryOp(BinOp::Offset, operands) => {
-                        let (lhs, _rhs) = &**operands;
-                        let src_local = match lhs {
-                            Operand::Copy(src) | Operand::Move(src) => src.local,
-                            Operand::Constant(_) => place.local,
-                        };
-                        Some((self.ptr_copy, vec![place.local, src_local]))
+                        let (ptr_operand, _offset) = &**operands;
+                        let src_local = Self::operand_local(ptr_operand).unwrap_or(place.local);
+                        vec![HookSite::new(self.ptr_copy, vec![place.local, src_local], span)]
                     }
 
                     // x = 1
-                    _ => Some((self.direct_write, vec![place.local])),
+                    _ => {
+                        vec![HookSite::new(self.direct_write, vec![place.local], span)]
+                    }
                 }
             },
-            _ => None,
+            _ => vec![]
         }
     }
 
     fn is_ptr_like(ty: Ty<'_>) -> bool {
         matches!(ty.kind(), ty::RawPtr(..) | ty::Ref(..))
+    }
+
+    fn operand_local(op: &Operand<'_>) -> Option<rustc_middle::mir::Local> {
+        match op {
+            Operand::Copy(p) | Operand::Move(p) => Some(p.local),
+            Operand::Constant(_) => None,
+        }
     }
 }
