@@ -22,8 +22,13 @@ impl Engine {
         std::mem::take(&mut self.violations)
     }
 
-    pub fn get_tag(&self, tag_id: TagId) -> &Tag {
-        &self.tags[&tag_id]
+    // Get a target from a given TagId, used for logging
+    // O(n) over shadow (possibly optimize in the future)
+    pub fn get_target(&self, tag_id: TagId) -> Option<&Target> {
+        self.shadow
+            .iter()
+            .find(|&(_, &shadow_id)| shadow_id == tag_id)
+            .map(|(target, _)| target)
     }
 }
 
