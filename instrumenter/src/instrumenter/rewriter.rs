@@ -1,6 +1,6 @@
 use super::hook_sites::{HookSites, HookSite};
 use rustc_middle::mir::{
-    BinOp, Body, Operand, Rvalue, Statement, StatementKind,
+    BinOp, Body, Operand, Rvalue, Statement, StatementKind, ProjectionElem, Place
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
@@ -71,12 +71,18 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 match rvalue {
                     // p = &raw const x, p = &raw mut x
                     Rvalue::RawPtr(_, referent) => {
-                        vec![HookSite::new(self.addr_of, vec![place.local, referent.local], span)]
+                        let hook_fn = 
+                            if !Self::place_deref(referent) { self.addr_of } else { self.ptr_copy };
+                        
+                        vec![HookSite::new(hook_fn, vec![place.local, referent.local], span)]
                     }
 
                     // p = &x, p = &mut x
                     Rvalue::Ref(_, _, referent) => {
-                        vec![HookSite::new(self.addr_of, vec![place.local, referent.local], span)]
+                        let hook_fn = 
+                            if !Self::place_deref(referent) { self.addr_of } else { self.ptr_copy };
+                        
+                        vec![HookSite::new(hook_fn, vec![place.local, referent.local], span)]
                     }
 
                     // x = *p
@@ -120,5 +126,9 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             Operand::Copy(p) | Operand::Move(p) => Some(p.local),
             Operand::Constant(_) => None,
         }
+    }
+
+    fn place_deref(referent: &Place) -> bool {
+        referent.projection.as_slice() == [ProjectionElem::Deref]
     }
 }
