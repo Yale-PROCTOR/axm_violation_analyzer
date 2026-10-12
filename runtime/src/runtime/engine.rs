@@ -60,6 +60,7 @@ impl Engine {
 
         let frame = self.frames.top();
         frame.roots.insert(loc, tag_id);
+        frame.bind();
 
         tag_id
     }
@@ -78,6 +79,7 @@ impl Engine {
 
         let frame = self.frames.top();
         frame.shadow.insert(dst, derived_tag);
+        frame.bind();
     }
 
     fn is_ancestor(&self, tag_id: TagId, other_id: TagId) -> bool {
@@ -136,8 +138,8 @@ impl Engine {
 }
 
 impl Engine {
-    pub fn call_begin(&mut self) {
-        self.frames.push();
+    pub fn call_begin(&mut self, nargs: u32) {
+        self.frames.push(nargs);
     }
 
     pub fn call_ret(&mut self, dst: NamedTarget, site: Arc<Site>) -> Vec<Violation> {
@@ -164,24 +166,25 @@ impl Engine {
 
 impl Engine {
     pub fn addr_of(&mut self, dst: NamedTarget, loc: NamedTarget, site: Arc<Site>) {
-        let root_id = self.root(loc, &site);
+        let frame = self.frames.current();
+        let root_id = frame.roots[&loc.target];
         self.derive(root_id, dst, site);
     }
 
     pub fn ptr_copy(&mut self, dst: NamedTarget, src: NamedTarget, site: Arc<Site>) {
-        let frame = self.frames.top();
+        let frame = self.frames.current();
         let src_tag = frame.shadow[&src.target];
         self.derive(src_tag, dst, site);
     }
 
     pub fn read(&mut self, var: NamedTarget, site: Arc<Site>) {
-        let frame = self.frames.top();
+        let frame = self.frames.current();
         let tag_id = frame.shadow[&var.target];
         self.read_tag(tag_id, &site);
     }
 
     pub fn write(&mut self, var: NamedTarget, site: Arc<Site>) {
-        let frame = self.frames.top();
+        let frame = self.frames.current();
         let tag_id = frame.shadow[&var.target];
         self.write_tag(tag_id, &site);
     }
