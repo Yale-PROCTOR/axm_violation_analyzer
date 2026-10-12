@@ -41,9 +41,12 @@ impl Hash for Target {
 
 // The unique, canonicalized name of a local
 #[derive(Clone, Hash, PartialEq, Eq)]
-pub struct Local {
-    pub def_path_hash: (u64, u64),
-    pub local: u32,
+pub struct Local(u32);
+
+impl Local {
+    pub fn new(local: u32) -> Self {
+        Self(local)
+    }
 }
 
 // Optional metadata associated with the local, such as variable name
