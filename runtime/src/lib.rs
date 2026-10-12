@@ -7,7 +7,7 @@ use std::sync::{Mutex, LazyLock, Arc};
 mod runtime;
 use runtime::engine::Engine;
 use runtime::violation::Violation;
-use runtime::target::{NamedTarget, Target, Local, Site};
+use runtime::local::{NamedLocal, Local, Site};
 
 mod logger;
 use logger::Logger;
@@ -23,16 +23,13 @@ macro_rules! define_hook {
             $( $var: (u32, &'static str) ),+
         ) {
             let location = ::std::panic::Location::caller();
-            let site = $crate::runtime::target::Site::get_site(location);
+            let site = $crate::runtime::local::Site::get_site(location);
 
             $(
                 let (local, name) = $var;
-                let $var = $crate::runtime::target::NamedTarget {
+                let $var = $crate::runtime::local::NamedLocal {
                     name,
-                    target: $crate::runtime::target::Target {
-                        local: $crate::runtime::target::Local::new(local),
-                        metadata: None,
-                    }
+                    local: $crate::runtime::local::Local::new(local),
                 };
             )+
 
@@ -57,15 +54,12 @@ pub fn call_begin(nargs: u32) {
 #[rustc_diagnostic_item = "axm_call_ret"]
 pub fn call_ret(dst: (u32, &'static str)) {
     let name = dst.1;
-    let target = Target {
-        local: Local::new(dst.0),
-        metadata: None,
-    };
+    let local = Local::new(dst.0);
 
     let location = std::panic::Location::caller();
     let site = Arc::new(Site::get_site(location));
     
-    let named = NamedTarget { name, target };
+    let named = NamedLocal { name, local };
 
     let mut engine = ENGINE.lock().unwrap();
     log_violations(engine.call_ret(named, site), &mut *engine);

@@ -1,12 +1,12 @@
 use super::tag::TagId;
 use super::violation::Violation;
-use super::target::Target;
+use super::local::Local;
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct Frame {
     pub args_left: u32,
-    pub shadow: HashMap<Target, TagId>,
-    pub roots: HashMap<Target, TagId>,
+    pub shadow: HashMap<Local, TagId>,
+    pub roots: HashMap<Local, TagId>,
     pub owned: HashSet<TagId>,
     pub violations: Vec<Violation>,
 }

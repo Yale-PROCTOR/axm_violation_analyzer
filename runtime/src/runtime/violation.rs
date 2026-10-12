@@ -1,5 +1,5 @@
 use super::tag::TagId;
-use super::target::Site;
+use super::local::Site;
 use std::sync::Arc;
 
 pub struct Violation {

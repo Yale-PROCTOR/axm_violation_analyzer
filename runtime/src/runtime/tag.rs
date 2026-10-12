@@ -1,8 +1,8 @@
-use super::target::{Target, Site};
+use super::local::{Metadata, Site};
 use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct TagId(u32);
+pub struct TagId(u64);
 
 impl TagId {
     pub(super) fn next(&mut self) -> Self {
@@ -13,9 +13,10 @@ impl TagId {
 }
 
 pub struct Tag {
-    pub target: Target,
+    pub(super) root: TagId,
     pub(super) parent: Option<TagId>,
-    pub(super) invby: Option<(TagId, Arc<Site>)>,
+    pub(super) invby: Option<(Metadata, Arc<Site>)>,
+    pub metadata: Metadata,
 }
 
 impl Tag {

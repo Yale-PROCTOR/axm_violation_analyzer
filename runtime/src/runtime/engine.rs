@@ -1,5 +1,5 @@
 use super::tag::{Tag, TagId};
-use super::target::{NamedTarget, Site, Local, Target};
+use super::local::{NamedLocal, Site, Local};
 use super::violation::{ActionKind, Violation};
 use super::frames::{Frames, Frame};
 use std::collections::HashMap;
@@ -20,65 +20,60 @@ impl Engine {
         }
     }
 
-    // Get a target from a given TagId, used for logging
-    // O(n) over all targets (shadow + roots) (possibly optimize in the future)
-    pub fn get_target(&self, tag_id: TagId) -> Option<&Target> {
-        for frame in &self.frames.0 {
-            let result = frame.shadow
-                .iter()
-                .chain(frame.roots.iter())
-                .find(|&(_, &shadow_id)| shadow_id == tag_id)
-                .map(|(target, _)| target);
-
-            if result.is_some() {
-                return result;
-            }
-        }
-        None
+    pub fn get_tag(&self, tag_id: TagId) -> Option<&Tag> {
+        self.tags.get(&tag_id)
     }
 }
 
 impl Engine {
-    fn register_tag(&mut self, tag: Tag) -> TagId {
+    fn register_tag(&mut self, mut tag: Tag, set_root: bool) -> TagId {
         let tag_id = self.next_tag_id.next();
+        
+        if set_root { 
+            tag.root = tag_id;
+        }
         self.tags.insert(tag_id, tag);
         tag_id
     }
 
-    fn root(&mut self, loc: NamedTarget, site: &Arc<Site>) -> TagId {
-        if let Some(&id) = self.frames.top().roots.get(&loc.target) {
+    fn root(&mut self, loc: NamedLocal, site: &Arc<Site>) -> TagId {
+        if let Some(&id) = self.frames.current().roots.get(&loc.local) {
             return id;
         }
 
-        let loc = loc.create_target(site.clone());
+        let metadata = loc.metadata(site.clone());
 
         let tag_id = self.register_tag(Tag {
-            target: loc.clone(),
+            root: TagId::default(),
             parent: None,
             invby: None,
-        });
+            metadata,
+        }, true);
 
-        let frame = self.frames.top();
-        frame.roots.insert(loc, tag_id);
+        let frame = self.frames.current();
+        frame.roots.insert(loc.local, tag_id);
         frame.bind();
 
         tag_id
     }
 
 
-    fn derive(&mut self, src_id: TagId, dst: NamedTarget, site: Arc<Site>) {
+    fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Arc<Site>) {
         let src = &self.tags[&src_id];
+        let root = src.root;
+        let invby = src.invby.clone();
+
+        let metadata = dst.metadata(site);
         
         let derived_tag = self.register_tag(Tag {
-            target: src.target.clone(),
+            root,
             parent: Some(src_id),
-            invby: src.invby.clone()
-        });
-
-        let dst = dst.create_target(site);
+            invby,
+            metadata,
+        }, false);
 
         let frame = self.frames.top();
-        frame.shadow.insert(dst, derived_tag);
+        frame.shadow.insert(dst.local, derived_tag);
         frame.bind();
     }
 
@@ -130,12 +125,17 @@ impl Engine {
             return;
         }
 
+        let (root, metadata) = {
+            let tag = &self.tags[&tag_id];
+            (tag.root, tag.metadata.clone())
+        };
+
         let invalid_tags: Vec<TagId> = self.tags
             .iter()
             .filter(|&(&other_id, other)| {
                 other_id != tag_id
                     && other.is_valid()
-                    && other.target == target
+                    && other.root == root
                     && !self.is_ancestor(other_id, tag_id)
             })
             .map(|(&other_id, _)| other_id)
@@ -156,11 +156,11 @@ impl Engine {
         self.frames.push(nargs);
     }
 
-    pub fn call_ret(&mut self, dst: NamedTarget, site: Arc<Site>) -> Vec<Violation> {
+    pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) -> Vec<Violation> {
         let mut callee = self.frames.pop();
-        let ret_target = Target { local: Local::new(0), metadata: None };
+        let ret_local = Local::new(0);
 
-        let ret = callee.shadow.get(&ret_target).copied();
+        let ret = callee.shadow.get(&ret_local).copied();
 
         match ret {
             Some(ret) => {
@@ -168,7 +168,7 @@ impl Engine {
                 self.derive(ret, dst, site);
             }
             _ => {
-                self.frames.top().shadow.remove(&dst.target);
+                self.frames.top().shadow.remove(&dst.local);
             }
         }
 
@@ -189,31 +189,31 @@ impl Engine {
 }
 
 impl Engine {
-    pub fn addr_of(&mut self, dst: NamedTarget, loc: NamedTarget, site: Arc<Site>) {
+    pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
         let frame = self.frames.current();
-        let root_id = frame.roots[&loc.target];
+        let root_id = frame.roots[&loc.local];
         self.derive(root_id, dst, site);
     }
 
-    pub fn ptr_copy(&mut self, dst: NamedTarget, src: NamedTarget, site: Arc<Site>) {
+    pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
         let frame = self.frames.current();
-        let src_tag = frame.shadow[&src.target];
+        let src_tag = frame.shadow[&src.local];
         self.derive(src_tag, dst, site);
     }
 
-    pub fn read(&mut self, var: NamedTarget, site: Arc<Site>) {
+    pub fn read(&mut self, var: NamedLocal, site: Arc<Site>) {
         let frame = self.frames.current();
-        let tag_id = frame.shadow[&var.target];
+        let tag_id = frame.shadow[&var.local];
         self.read_tag(tag_id, &site);
     }
 
-    pub fn write(&mut self, var: NamedTarget, site: Arc<Site>) {
+    pub fn write(&mut self, var: NamedLocal, site: Arc<Site>) {
         let frame = self.frames.current();
-        let tag_id = frame.shadow[&var.target];
+        let tag_id = frame.shadow[&var.local];
         self.write_tag(tag_id, &site);
     }
 
-    pub fn direct_write(&mut self, loc: NamedTarget, site: Arc<Site>) {
+    pub fn direct_write(&mut self, loc: NamedLocal, site: Arc<Site>) {
         let root_id = self.root(loc, &site);
         self.write_tag(root_id, &site);
     }
