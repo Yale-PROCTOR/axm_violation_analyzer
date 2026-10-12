@@ -36,8 +36,16 @@ impl Engine {
         tag_id
     }
 
-    fn root(&mut self, loc: NamedLocal, site: &Arc<Site>) -> TagId {
-        if let Some(&id) = self.frames.current().roots.get(&loc.local) {
+    fn root_frame(&mut self, lhs: bool) -> &mut Frame {
+        if lhs {
+            self.frames.top()
+        } else {
+            self.frames.current()
+        }
+    }
+
+    fn root(&mut self, loc: NamedLocal, site: &Arc<Site>, lhs: bool) -> TagId {
+        if let Some(&id) = self.root_frame(lhs).roots.get(&loc.local) {
             return id;
         }
 
@@ -50,13 +58,14 @@ impl Engine {
             metadata,
         }, true);
 
-        let frame = self.frames.current();
-        frame.roots.insert(loc.local, tag_id);
-        frame.bind();
+        self.root_frame(lhs).roots.insert(loc.local, tag_id);
+
+        if lhs {
+            self.frames.top().bind();
+        }
 
         tag_id
     }
-
 
     fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Arc<Site>) {
         let src = &self.tags[&src_id];
@@ -189,8 +198,7 @@ impl Engine {
 
 impl Engine {
     pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
-        let frame = self.frames.current();
-        let root_id = frame.roots[&loc.local];
+        let root_id = self.root(loc, &site, false);
         self.derive(root_id, dst, site);
     }
 
@@ -213,7 +221,7 @@ impl Engine {
     }
 
     pub fn direct_write(&mut self, loc: NamedLocal, site: Arc<Site>) {
-        let root_id = self.root(loc, &site);
+        let root_id = self.root(loc, &site, true);
         self.write_tag(root_id, &site);
     }
 }
