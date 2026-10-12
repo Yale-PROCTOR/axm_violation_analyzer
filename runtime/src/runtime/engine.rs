@@ -1,5 +1,5 @@
 use super::tag::{Tag, TagId};
-use super::target::{NamedTarget, Site, Target};
+use super::target::{NamedTarget, Site, Local, Target};
 use super::violation::{ActionKind, Violation};
 use super::frames::{Frames, Frame};
 use std::collections::HashMap;
@@ -82,6 +82,20 @@ impl Engine {
         frame.bind();
     }
 
+    fn adopt(&mut self, callee: &mut Frame, ret: TagId) {
+        let caller = self.frames.top();
+
+        let mut cur = Some(ret);
+
+        while let Some(id) = cur {
+            if !callee.owned.remove(&id) {
+                break;
+            }
+            caller.owned.insert(id);
+            cur = self.tags.get(&id).and_then(|t| t.parent);
+        }
+    }
+
     fn is_ancestor(&self, tag_id: TagId, other_id: TagId) -> bool {
         let mut current = Some(other_id);
         while let Some(current_tag) = current {
@@ -143,12 +157,22 @@ impl Engine {
     }
 
     pub fn call_ret(&mut self, dst: NamedTarget, site: Arc<Site>) -> Vec<Violation> {
-        let mut _callee = self.frames.pop();
-        
-        // TODO: adopt return tag and its parents
-        todo!();
+        let mut callee = self.frames.pop();
+        let ret_target = Target { local: Local::new(0), metadata: None };
 
-        // self.free_frame(callee)
+        let ret = callee.shadow.get(&ret_target).copied();
+
+        match ret {
+            Some(ret) => {
+                self.adopt(&mut callee, ret);
+                self.derive(ret, dst, site);
+            }
+            _ => {
+                self.frames.top().shadow.remove(&dst.target);
+            }
+        }
+
+        self.free_frame(callee)
     }
 
     pub fn call_end(&mut self) -> Vec<Violation> {
