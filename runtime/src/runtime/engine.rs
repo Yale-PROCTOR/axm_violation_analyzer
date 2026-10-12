@@ -102,13 +102,14 @@ impl Engine {
         false
     }
 
-    fn access(&mut self, tag_id: TagId, site: Arc<Site>, action: ActionKind) -> bool {
+    fn access(&mut self, tag_id: TagId, site: &Arc<Site>, action: ActionKind) -> bool {
         let frame = self.frames.top();
 
         let tag = &self.tags[&tag_id];
-        if let Some((wt, ws)) = tag.invby.clone() {
+
+        if let Some((by_metadata, by_site)) = tag.invby.clone() {
             frame.violations.push(
-                Violation::new(tag_id, action, site, wt, ws)
+                Violation::new(tag_id, action, site.clone(), by_metadata, by_site)
             );
             return false;
         }
@@ -116,12 +117,11 @@ impl Engine {
     }
 
     fn read_tag(&mut self, tag_id: TagId, site: &Arc<Site>) {
-        self.access(tag_id, site.clone(), ActionKind::Read);
+        self.access(tag_id, site, ActionKind::Read);
     }
 
     fn write_tag(&mut self, tag_id: TagId, site: &Arc<Site>) {
-        let target = self.tags[&tag_id].target.clone();
-        if !self.access(tag_id, site.clone(), ActionKind::Write) {
+        if !self.access(tag_id, site, ActionKind::Write) {
             return;
         }
 
@@ -144,8 +144,7 @@ impl Engine {
 
         for id in invalid_tags {
             if let Some(other) = self.tags.get_mut(&id) {
-                // TODO: tag_id could be an invalid reference here. Either adopt the tag or pass metadata by value
-                other.invalidate(tag_id, site.clone());
+                other.invalidate(metadata.clone(), site.clone());
             }
         }
     }

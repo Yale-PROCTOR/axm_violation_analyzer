@@ -24,7 +24,7 @@ impl Tag {
         self.invby.is_none()
     }
 
-    pub(super) fn invalidate(&mut self, tag_id: TagId, site: Arc<Site>) {
-        self.invby = Some((tag_id, site));
+    pub(super) fn invalidate(&mut self, by_metadata: Metadata, site: Arc<Site>) {
+        self.invby = Some((by_metadata, site));
     }
 }

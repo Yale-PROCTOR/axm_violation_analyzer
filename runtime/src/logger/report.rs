@@ -21,7 +21,7 @@ impl Violation {
             tag: Tag::from(tag),
             access: ActionKind::from(&violation.access),
             site: Site::from(&*violation.site),
-            by_tag: Tag::from_tag(engine, violation.by_tag),
+            by_tag: Tag::from_metadata(&violation.by_metadata),
             by_site: Site::from(&*violation.by_site),
         }
     }
@@ -80,6 +80,14 @@ impl From<&RuntimeMetadata> for Metadata {
 #[derive(Serialize)]
 struct Tag {
     metadata: Metadata,
+}
+
+impl Tag {
+    fn from_metadata(metadata: &RuntimeMetadata) -> Self {
+        Self {
+            metadata: Metadata::from(metadata),
+        }
+    }
 }
 
 impl From<&RuntimeTag> for Tag {
