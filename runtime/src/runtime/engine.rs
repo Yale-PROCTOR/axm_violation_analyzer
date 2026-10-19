@@ -160,7 +160,7 @@ impl Engine {
 }
 
 impl Engine {
-    pub fn call_begin(&mut self, nargs: u32) {
+    pub fn call_begin(&mut self, nargs: usize) {
         self.frames.push(nargs);
     }
 

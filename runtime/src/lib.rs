@@ -46,7 +46,7 @@ define_hook!(direct_write; loc);
 
 
 #[rustc_diagnostic_item = "axm_call_begin"]
-pub fn call_begin(nargs: u32) {
+pub fn call_begin(nargs: usize) {
     ENGINE.lock().unwrap().call_begin(nargs);
 }
 

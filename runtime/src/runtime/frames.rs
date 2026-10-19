@@ -4,7 +4,7 @@ use super::local::Local;
 use std::collections::{HashMap, HashSet};
 
 pub(super) struct Frame {
-    pub args_left: u32,
+    pub args_left: usize,
     pub shadow: HashMap<Local, TagId>,
     pub roots: HashMap<Local, TagId>,
     pub owned: HashSet<TagId>,
@@ -12,7 +12,7 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    pub(super) fn new(args_left: u32) -> Self {
+    pub(super) fn new(args_left: usize) -> Self {
         Self {
             args_left,
             shadow: HashMap::new(),
@@ -34,7 +34,7 @@ impl Frames {
         Self(vec![Frame::new(0)])
     }
 
-    pub(super) fn push(&mut self, args_left: u32) {
+    pub(super) fn push(&mut self, args_left: usize) {
         self.0.push(Frame::new(args_left));
     }
 
