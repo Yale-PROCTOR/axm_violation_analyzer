@@ -12,6 +12,9 @@ use runtime::local::{NamedLocal, Local, Site};
 mod logger;
 use logger::Logger;
 
+#[cfg(test)]
+mod tests;
+
 static ENGINE: LazyLock<Mutex<Engine>> =
     LazyLock::new(|| Mutex::new(Engine::new()));
 
