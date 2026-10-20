@@ -2,7 +2,7 @@ use serde::Serialize;
 
 use crate::runtime::engine::Engine;
 
-use super::{RuntimeViolation, RuntimeSite, RuntimeTagId, RuntimeMetadata, RuntimeActionKind};
+use super::{RuntimeViolation, RuntimeSite, RuntimeTag, RuntimeMetadata, RuntimeActionKind};
 
 #[derive(Serialize)]
 pub(super) struct Violation {
@@ -15,11 +15,13 @@ pub(super) struct Violation {
 
 impl Violation {
     pub(super) fn from_violation(engine: &Engine, violation: &RuntimeViolation) -> Self {
+        let tag = engine.get_tag(violation.tag_id).unwrap();
+
         Self {
-            tag: Tag::from_tag(engine, violation.tag_id),
+            tag: Tag::from(tag),
             access: ActionKind::from(&violation.access),
             site: Site::from(&*violation.site),
-            by_tag: Tag::from_tag(engine, violation.by_tag),
+            by_tag: Tag::from_metadata(&violation.by_metadata),
             by_site: Site::from(&*violation.by_site),
         }
     }
@@ -81,11 +83,17 @@ struct Tag {
 }
 
 impl Tag {
-    fn from_tag(engine: &Engine, tag: RuntimeTagId) -> Self {
-        let target = engine.get_target(tag).unwrap();
-
+    fn from_metadata(metadata: &RuntimeMetadata) -> Self {
         Self {
-            metadata: Metadata::from(target.metadata.as_ref().unwrap()),
+            metadata: Metadata::from(metadata),
+        }
+    }
+}
+
+impl From<&RuntimeTag> for Tag {
+    fn from(tag: &RuntimeTag) -> Self {
+        Self {
+            metadata: Metadata::from(&tag.metadata),
         }
     }
 }

@@ -2,10 +2,12 @@
 #![allow(internal_features)]
 #![feature(rustc_attrs)]
 
-use std::sync::{Mutex, LazyLock};
+use std::sync::{Mutex, LazyLock, Arc};
 
 mod runtime;
 use runtime::engine::Engine;
+use runtime::violation::Violation;
+use runtime::local::{NamedLocal, Local, Site};
 
 mod logger;
 use logger::Logger;
@@ -18,25 +20,20 @@ macro_rules! define_hook {
         #[track_caller]
         #[rustc_diagnostic_item = concat!("axm_", stringify!($name))]
         pub fn $name(
-            $( $var: (u64, u64, u32, &'static str) ),+
+            $( $var: (u32, &'static str) ),+
         ) {
             let location = ::std::panic::Location::caller();
-            let site = $crate::runtime::target::Site::get_site(location);
+            let site = $crate::runtime::local::Site::get_site(location);
 
             $(
-                let (hi, lo, local, name) = $var;
-                let $var = $crate::runtime::target::NamedTarget {
+                let (local, name) = $var;
+                let $var = $crate::runtime::local::NamedLocal {
                     name,
-                    target: $crate::runtime::target::Target {
-                        local: $crate::runtime::target::Local { def_path_hash: (hi, lo), local },
-                        metadata: None,
-                    }
+                    local: $crate::runtime::local::Local::new(local),
                 };
             )+
 
-            let mut engine = $crate::ENGINE.lock().unwrap();
-            engine.$name($( $var, )+ ::std::sync::Arc::new(site));
-            log_violations(&mut *engine);
+            $crate::ENGINE.lock().unwrap().$name($( $var, )+ ::std::sync::Arc::new(site));
         }
     };
 }
@@ -47,8 +44,35 @@ define_hook!(read; var);
 define_hook!(write; var);
 define_hook!(direct_write; loc);
 
-fn log_violations(engine: &mut Engine) {
-    let violations = engine.flush_violations();
+
+#[rustc_diagnostic_item = "axm_call_begin"]
+pub fn call_begin(nargs: usize) {
+    ENGINE.lock().unwrap().call_begin(nargs);
+}
+
+#[track_caller]
+#[rustc_diagnostic_item = "axm_call_ret"]
+pub fn call_ret(dst: (u32, &'static str)) {
+    let name = dst.1;
+    let local = Local::new(dst.0);
+
+    let location = std::panic::Location::caller();
+    let site = Arc::new(Site::get_site(location));
+    
+    let named = NamedLocal { name, local };
+
+    let mut engine = ENGINE.lock().unwrap();
+    log_violations(engine.call_ret(named, site), &mut *engine);
+}
+
+#[rustc_diagnostic_item = "axm_call_end"]
+pub fn call_end() {
+    let mut engine = ENGINE.lock().unwrap();
+    log_violations(engine.call_end(), &mut *engine);
+}
+
+
+fn log_violations(violations: Vec<Violation>, engine: &mut Engine) {
     if !violations.is_empty() {
         let logger = Logger::new(engine);
         for violation in &violations {
