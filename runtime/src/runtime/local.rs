@@ -38,9 +38,10 @@ pub struct Site {
 
 impl Site {
     #[inline(never)]
-    pub(crate) fn get_site(location: &'static Location<'static>) -> Self {
+    #[track_caller]
+    pub(crate) fn get_site() -> Self {
         Self {
-            location,
+            location: Location::caller(),
             bt: Backtrace::force_capture(),
         }
     }

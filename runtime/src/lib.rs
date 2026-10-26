@@ -22,8 +22,7 @@ macro_rules! define_hook {
         pub fn $name(
             $( $var: (u32, &'static str) ),+
         ) {
-            let location = ::std::panic::Location::caller();
-            let site = $crate::runtime::local::Site::get_site(location);
+            let site = $crate::runtime::local::Site::get_site();
 
             $(
                 let (local, name) = $var;
@@ -56,8 +55,7 @@ pub fn call_ret(dst: (u32, &'static str)) {
     let name = dst.1;
     let local = Local::new(dst.0);
 
-    let location = std::panic::Location::caller();
-    let site = Arc::new(Site::get_site(location));
+    let site = Arc::new(Site::get_site());
     
     let named = NamedLocal { name, local };
 
