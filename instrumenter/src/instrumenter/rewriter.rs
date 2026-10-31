@@ -26,7 +26,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         let resolve = |name: &str| {
             tcx.get_diagnostic_item(Symbol::intern(name)).unwrap()
         };
-        
+
         Self {
             tcx,
             body,
@@ -109,11 +109,11 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
     fn classify(&self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, func: Option<&Operand<'tcx>>, span: Span) -> Vec<HookSite> {
         let local_decls = &self.body.local_decls;
 
-        // *p = x 
+        // *p = x
         if place.is_indirect() {
             let mut sites = Vec::new();
             match rvalue {
-            // *p = *q
+                // *p = *q
                 Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
                     sites.push(self.hooksite_id(self.read, vec![src.local], func, span));
                 }
@@ -154,8 +154,15 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             }
 
             // p = q
-            Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+            Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) |
+            Rvalue::CopyForDeref(src)
                 if Self::is_ptr_like(src.ty(local_decls, self.tcx).ty) =>
+            {
+                vec![self.hooksite_id(self.ptr_copy, vec![place.local, src.local], func, span)]
+            }
+            
+            Rvalue::Cast(_, Operand::Copy(src) | Operand::Move(src), ty)
+                if Self::is_ptr_like(*ty) =>
             {
                 vec![self.hooksite_id(self.ptr_copy, vec![place.local, src.local], func, span)]
             }
