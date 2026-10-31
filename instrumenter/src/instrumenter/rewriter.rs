@@ -1,7 +1,8 @@
 use super::hook_sites::{HookSites, HookSite, ArgsKind};
 use super::named_local::NamedLocal;
+use super::extern_rewriter::{intrinsic_effect, IntrinsicEffect};
 use rustc_middle::mir::{
-    BinOp, Body, Operand, Rvalue, Statement, StatementKind, ProjectionElem, Place,
+    Body, Operand, Rvalue, Statement, StatementKind, ProjectionElem, Place,
     Terminator, TerminatorKind, Local,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
@@ -111,12 +112,16 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         // *p = x 
         if place.is_indirect() {
             let mut sites = Vec::new();
-
+            match rvalue {
             // *p = *q
-            if let Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) = rvalue {
-                if src.is_indirect() {
+                Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
                     sites.push(self.hooksite_id(self.read, vec![src.local], func, span));
                 }
+                Rvalue::BinaryOp(_, operands) => {
+                    let (lhs, rhs) = &**operands;
+                    sites.extend(self.indirect_reads(&[lhs, rhs], func, span));
+                }
+                _ => {}
             }
 
             sites.push(self.hooksite_id(self.write, vec![place.local], func, span));
@@ -155,11 +160,20 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 vec![self.hooksite_id(self.ptr_copy, vec![place.local, src.local], func, span)]
             }
 
-            // p = q.offset(i)
-            Rvalue::BinaryOp(BinOp::Offset, operands) => {
-                let (ptr_operand, _offset) = &**operands;
-                let src_local = Self::operand_local(ptr_operand).unwrap_or(place.local);
-                vec![self.hooksite_id(self.ptr_copy, vec![place.local, src_local], func, span)]
+            // p = q.offset(i), x = a + b, b = p < q, ...
+            Rvalue::BinaryOp(op, operands) => {
+                let (lhs, rhs) = &**operands;
+                let mut sites = self.indirect_reads(&[lhs, rhs], None, span);
+                match intrinsic_effect(*op) {
+                    IntrinsicEffect::DerivesPtr => {
+                        let src = Self::operand_local(lhs).unwrap_or(place.local);
+                        sites.push(self.hooksite_id(self.ptr_copy, vec![place.local, src], func, span));
+                    }
+                    IntrinsicEffect::Scalar => {
+                        sites.push(self.hooksite_id(self.direct_write, vec![place.local], func, span));
+                    }
+                }
+                sites
             }
 
             // x = 1
@@ -167,6 +181,18 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 vec![self.hooksite_id(self.direct_write, vec![place.local], func, span)]
             }
         }
+    }
+
+    fn indirect_reads(&self, operands: &[&Operand<'tcx>], func: Option<&Operand<'tcx>>, span: Span) -> Vec<HookSite> {
+        operands
+            .iter()
+            .filter_map(|op| match op {
+                Operand::Copy(p) | Operand::Move(p) if p.is_indirect() => {
+                    Some(self.hooksite_id(self.read, vec![p.local], func, span))
+                }
+                _ => None,
+            })
+            .collect()
     }
 
     fn hooksite_nargs(hook_fn: DefId, nargs: usize, span: Span) -> HookSite {
