@@ -7,7 +7,7 @@ use rustc_middle::mir::{
     Terminator, TerminatorKind, UnwindAction,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
-use rustc_span::Span;
+use rustc_span::{Span, DUMMY_SP};
 use rustc_abi::FieldIdx;
 use rustc_index::IndexVec;
 use rustc_span::source_map::Spanned;
@@ -22,7 +22,9 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         Self { tcx, body }
     }
 
-    pub(super) fn inject(&mut self, sites: HookSites) {
+    pub(super) fn inject(&mut self, mut sites: HookSites) {
+        self.reserve_locals(&mut sites);
+
         for (bb_idx, bb_sites) in sites.into_iter() {
             self.inject_bb_sites(bb_idx, bb_sites);
         }
@@ -168,5 +170,11 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
             user_ty: None,
             const_: Const::from_bits(self.tcx, v, ty::TypingEnv::fully_monomorphized(), ty),
         }))
+    }
+
+    fn reserve_locals(&mut self, sites: &mut HookSites) {
+        for _ in 0..*sites.num_reserved() {
+            self.body.local_decls.push(LocalDecl::new(self.tcx.types.unit, DUMMY_SP));
+        }
     }
 }

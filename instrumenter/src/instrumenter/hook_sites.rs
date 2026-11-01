@@ -4,15 +4,29 @@ use rustc_span::def_id::DefId;
 use rustc_span::Span;
 use std::vec::IntoIter;
 
-pub(super) struct HookSites(Vec<(BasicBlock, Vec<HookSite>)>);
+pub(super) struct HookSites {
+    bb_sites: Vec<(BasicBlock, Vec<HookSite>)>,
+    reserved: usize,
+}
 
 impl HookSites {
     pub(super) fn new() -> Self {
-        Self(Vec::new())
+        Self {
+            bb_sites: Vec::new(),
+            reserved: 0,
+        }
     }
 
-    pub(super) fn push(&mut self, bb_idx: BasicBlock, bb_sites: Vec<HookSite>) {
-        self.0.push((bb_idx, bb_sites));
+    pub(super) fn next_site(&mut self, bb_idx: BasicBlock) {
+        self.bb_sites.push((bb_idx, Vec::new()));
+    }
+
+    pub(super) fn push(&mut self, site: HookSite) {
+        self.bb_sites.last_mut().unwrap().1.push(site)
+    }
+
+    pub(super) fn num_reserved(&mut self) -> &mut usize {
+        &mut self.reserved
     }
 }
 
@@ -21,7 +35,7 @@ impl IntoIterator for HookSites {
     type IntoIter = IntoIter<Self::Item>;
 
     fn into_iter(self) -> Self::IntoIter {
-        self.0.into_iter()
+        self.bb_sites.into_iter()
     }
 }
 

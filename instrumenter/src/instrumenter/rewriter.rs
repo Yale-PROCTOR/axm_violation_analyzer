@@ -44,74 +44,74 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         let mut sites = HookSites::new();
 
         for (bb_idx, bb_data) in self.body.basic_blocks.iter_enumerated() {
-            let mut bb_sites = Vec::new();
+            sites.next_site(bb_idx);
 
             for stmt in &bb_data.statements {
-                bb_sites.extend(self.classify_statement(stmt));
+                self.classify_statement(stmt, &mut sites);
             }
             
             let terminator = bb_data.terminator();
-            bb_sites.extend(self.classify_terminator(terminator));
-
-            sites.push(bb_idx, bb_sites);
+            self.classify_terminator(terminator, &mut sites);
         }
         
         sites
     }
 
-    fn classify_terminator(&self, terminator: &Terminator<'tcx>) -> Vec<HookSite> {
+    fn classify_terminator(&self, terminator: &Terminator<'tcx>, sites: &mut HookSites) {
         let span = terminator.source_info.span;
 
         match &terminator.kind {
             TerminatorKind::Call { func, args, destination, .. } => {
-                let mut bb_sites = vec![
-                    Self::hooksite_nargs(self.call_begin, args.len(), span)
-                ];
+                sites.push(Self::hooksite_nargs(self.call_begin, args.len(), span));
 
-                bb_sites.extend(args
+                args
                     .iter()
                     .enumerate()
-                    .flat_map(|(i, arg)| {
+                    .for_each(|(i, arg)| {
                         self.classify(
                             &Place::from(Local::from_usize(i + 1)), 
                             &Rvalue::Use(arg.node.clone()), 
                             Some(func),
                             span,
+                            sites,
                         )
-                    })
-                );
+                    });
 
                 // TODO: We currently cannot handle indirect destinations and assume there is no projection
                 assert!(!destination.is_indirect());
 
-                bb_sites.push(
+                sites.push(
                     self.hooksite_id(self.call_ret, vec![destination.local], None, terminator.source_info.span)
                 );
-
-                bb_sites
             },
-            _ => vec![]
+            _ => { }
         }
     }
 
-    fn classify_statement(&self, stmt: &Statement<'tcx>) -> Vec<HookSite> {
+    fn classify_statement(&self, stmt: &Statement<'tcx>, sites: &mut HookSites) {
         let span = stmt.source_info.span;
         
         match &stmt.kind {
             StatementKind::Assign(assign) => {
                 let (place, rvalue) = &**assign;
-                self.classify(place, rvalue, None, span)
+                self.classify(place, rvalue, None, span, sites)
             },
-            _ => vec![]
+            _ => { }
         }
     }
 
-    fn classify(&self, place: &Place<'tcx>, rvalue: &Rvalue<'tcx>, func: Option<&Operand<'tcx>>, span: Span) -> Vec<HookSite> {
+    fn classify(
+        &self,
+        place: &Place<'tcx>,
+        rvalue: &Rvalue<'tcx>,
+        func: Option<&Operand<'tcx>>,
+        span: Span,
+        sites: &mut HookSites,
+    ) {
         let local_decls = &self.body.local_decls;
 
         // *p = x
         if place.is_indirect() {
-            let mut sites = Vec::new();
             match rvalue {
                 // *p = *q
                 Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
@@ -119,13 +119,13 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 }
                 Rvalue::BinaryOp(_, operands) => {
                     let (lhs, rhs) = &**operands;
-                    sites.extend(self.indirect_reads(&[lhs, rhs], func, span));
+                    self.indirect_reads(&[lhs, rhs], func, span, sites);
                 }
                 _ => {}
             }
 
             sites.push(self.hooksite_id(self.write, vec![place.local], func, span));
-            return sites;
+            return;
         }
 
         match rvalue {
@@ -134,7 +134,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 let hook_fn = 
                     if !Self::place_deref(referent) { self.addr_of } else { self.ptr_copy };
                 
-                vec![self.hooksite_id(hook_fn, vec![place.local, referent.local], func, span)]
+                sites.push(self.hooksite_id(hook_fn, vec![place.local, referent.local], func, span))
             }
 
             // p = &x, p = &mut x
@@ -142,15 +142,13 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 let hook_fn = 
                     if !Self::place_deref(referent) { self.addr_of } else { self.ptr_copy };
                 
-                vec![self.hooksite_id(hook_fn, vec![place.local, referent.local], func, span)]
+                sites.push(self.hooksite_id(hook_fn, vec![place.local, referent.local], func, span))
             }
 
             // x = *p
             Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
-                vec![
-                    self.hooksite_id(self.read, vec![src.local], None, span),
-                    self.hooksite_id(self.direct_write, vec![place.local], func, span)
-                ]
+                sites.push(self.hooksite_id(self.read, vec![src.local], None, span));
+                sites.push(self.hooksite_id(self.direct_write, vec![place.local], func, span));
             }
 
             // p = q
@@ -158,19 +156,19 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             Rvalue::CopyForDeref(src)
                 if Self::is_ptr_like(src.ty(local_decls, self.tcx).ty) =>
             {
-                vec![self.hooksite_id(self.ptr_copy, vec![place.local, src.local], func, span)]
+                sites.push(self.hooksite_id(self.ptr_copy, vec![place.local, src.local], func, span))
             }
             
             Rvalue::Cast(_, Operand::Copy(src) | Operand::Move(src), ty)
                 if Self::is_ptr_like(*ty) =>
             {
-                vec![self.hooksite_id(self.ptr_copy, vec![place.local, src.local], func, span)]
+                sites.push(self.hooksite_id(self.ptr_copy, vec![place.local, src.local], func, span))
             }
 
             // p = q.offset(i), x = a + b, b = p < q, ...
             Rvalue::BinaryOp(op, operands) => {
                 let (lhs, rhs) = &**operands;
-                let mut sites = self.indirect_reads(&[lhs, rhs], None, span);
+                self.indirect_reads(&[lhs, rhs], None, span, sites);
                 match intrinsic_effect(*op) {
                     IntrinsicEffect::DerivesPtr => {
                         let src = Self::operand_local(lhs).unwrap_or(place.local);
@@ -180,26 +178,39 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                         sites.push(self.hooksite_id(self.direct_write, vec![place.local], func, span));
                     }
                 }
-                sites
+            }
+
+            // p = "Hello, World!"
+            Rvalue::Use(Operand::Constant(constant))
+                if Self::is_ptr_like(constant.const_.ty()) =>
+            {
+                let local = self.alloc_reserved_local(sites);
+                sites.push(self.hooksite_id(self.addr_of, vec![place.local, local], func, span))
             }
 
             // x = 1
             _ => {
-                vec![self.hooksite_id(self.direct_write, vec![place.local], func, span)]
+                sites.push(self.hooksite_id(self.direct_write, vec![place.local], func, span))
             }
         }
     }
 
-    fn indirect_reads(&self, operands: &[&Operand<'tcx>], func: Option<&Operand<'tcx>>, span: Span) -> Vec<HookSite> {
+    fn alloc_reserved_local(&self, sites: &mut HookSites) -> Local {
+        let reserved = sites.num_reserved();
+        let idx = self.body.local_decls.len() + *reserved;
+        *reserved += 1;
+        Local::from_usize(idx)
+    }
+
+    fn indirect_reads(&self, operands: &[&Operand<'tcx>], func: Option<&Operand<'tcx>>, span: Span, sites: &mut HookSites) {
         operands
             .iter()
-            .filter_map(|op| match op {
+            .for_each(|op| match op {
                 Operand::Copy(p) | Operand::Move(p) if p.is_indirect() => {
-                    Some(self.hooksite_id(self.read, vec![p.local], func, span))
-                }
-                _ => None,
+                    sites.push(self.hooksite_id(self.read, vec![p.local], func, span))
+                },
+                _ => { }
             })
-            .collect()
     }
 
     fn hooksite_nargs(hook_fn: DefId, nargs: usize, span: Span) -> HookSite {
