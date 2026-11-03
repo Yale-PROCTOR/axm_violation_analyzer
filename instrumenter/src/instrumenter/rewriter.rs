@@ -2,8 +2,8 @@ use super::hook_sites::{HookSites, HookSite, ArgsKind};
 use super::named_local::NamedLocal;
 use super::extern_rewriter::{intrinsic_effect, IntrinsicEffect};
 use rustc_middle::mir::{
-    Body, Operand, Rvalue, Statement, StatementKind, ProjectionElem, Place,
-    Terminator, TerminatorKind, Local,
+    BasicBlockData, Body, Operand, Rvalue, Statement, StatementKind, ProjectionElem, Place,
+    Terminator, TerminatorKind, Local, START_BLOCK,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
@@ -14,6 +14,8 @@ pub struct OffsetRewriter<'tcx, 'a> {
     body: &'a mut Body<'tcx>,
     call_begin: DefId,
     call_ret: DefId,
+    fn_entry: DefId,
+    fn_exit: DefId,
     addr_of: DefId,
     ptr_copy: DefId,
     read: DefId,
@@ -27,11 +29,15 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             tcx.get_diagnostic_item(Symbol::intern(name)).unwrap()
         };
 
+        Self::isolate_start_block(body);
+
         Self {
             tcx,
             body,
             call_begin: resolve("axm_call_begin"),
             call_ret: resolve("axm_call_ret"),
+            fn_entry: resolve("axm_fn_entry"),
+            fn_exit: resolve("axm_fn_exit"),
             addr_of: resolve("axm_addr_of"),
             ptr_copy: resolve("axm_ptr_copy"),
             read: resolve("axm_read"),
@@ -46,15 +52,49 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         for (bb_idx, bb_data) in self.body.basic_blocks.iter_enumerated() {
             sites.next_site(bb_idx);
 
+            if bb_idx == START_BLOCK {
+                sites.push(self.hooksite_id(self.fn_entry, vec![], None, self.body.span));
+            }
+
             for stmt in &bb_data.statements {
                 self.classify_statement(stmt, &mut sites);
             }
             
             let terminator = bb_data.terminator();
             self.classify_terminator(terminator, &mut sites);
+
+            if let TerminatorKind::Return = terminator.kind {
+                sites.push(self.hooksite_id(self.fn_exit, vec![], None, terminator.source_info.span));
+            }
         }
         
         sites
+    }
+
+    /// `fn_entry` must run exactly once per call, so the start block must not
+    /// be the target of any edge (e.g. a loop back-edge). If it is, move its
+    /// contents to a new block and make the start block a plain `goto`.
+    fn isolate_start_block(body: &mut Body<'tcx>) {
+        if body.basic_blocks.predecessors()[START_BLOCK].is_empty() {
+            return;
+        }
+
+        let start = body.basic_blocks[START_BLOCK].terminator().source_info;
+        let blocks = body.basic_blocks_mut();
+        let moved = blocks.push(blocks[START_BLOCK].clone());
+
+        for bb_data in blocks.iter_mut() {
+            bb_data.terminator_mut().successors_mut(|target| {
+                if *target == START_BLOCK {
+                    *target = moved;
+                }
+            });
+        }
+
+        blocks[START_BLOCK] = BasicBlockData::new(
+            Some(Terminator { source_info: start, kind: TerminatorKind::Goto { target: moved } }),
+            false,
+        );
     }
 
     fn classify_terminator(&self, terminator: &Terminator<'tcx>, sites: &mut HookSites) {

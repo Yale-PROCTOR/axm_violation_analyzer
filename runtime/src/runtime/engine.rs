@@ -9,6 +9,8 @@ pub struct Engine {
     next_tag_id: TagId,
     tags: HashMap<TagId, Tag>,
     frames: Frames,
+    /// Violations detected since the last `take_violations`.
+    violations: Vec<Violation>,
 }
 
 impl Engine {
@@ -17,11 +19,12 @@ impl Engine {
             next_tag_id: TagId::default(),
             tags: HashMap::new(),
             frames: Frames::new(),
+            violations: Vec::new(),
         }
     }
 
-    pub fn get_tag(&self, tag_id: TagId) -> Option<&Tag> {
-        self.tags.get(&tag_id)
+    pub fn take_violations(&mut self) -> Vec<Violation> {
+        std::mem::take(&mut self.violations)
     }
 }
 
@@ -112,13 +115,11 @@ impl Engine {
     }
 
     fn access(&mut self, tag_id: TagId, site: &Arc<Site>, action: ActionKind) -> bool {
-        let frame = self.frames.top();
-
         let tag = &self.tags[&tag_id];
 
         if let Some((by_metadata, by_site)) = tag.invby.clone() {
-            frame.violations.push(
-                Violation::new(tag_id, action, site.clone(), by_metadata, by_site)
+            self.violations.push(
+                Violation::new(tag.metadata.clone(), action, site.clone(), by_metadata, by_site)
             );
             return false;
         }
@@ -164,7 +165,30 @@ impl Engine {
         self.frames.push(nargs);
     }
 
-    pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) -> Vec<Violation> {
+    /// Entry of an instrumented function. Claims the frame pushed by an
+    /// instrumented caller's `call_begin`; otherwise the caller is not
+    /// instrumented (FFI, function pointer, uninstrumented std code) and the
+    /// function gets a fresh frame of its own.
+    pub fn fn_entry(&mut self) {
+        let top = self.frames.top();
+        if top.pending {
+            top.pending = false;
+        } else {
+            self.frames.push_foreign();
+        }
+    }
+
+    /// Return from an instrumented function. Only frames pushed by
+    /// `fn_entry` are popped here; the others are popped by the caller's
+    /// `call_ret`.
+    pub fn fn_exit(&mut self) {
+        if self.frames.top().foreign {
+            let frame = self.frames.pop();
+            self.free_frame(frame);
+        }
+    }
+
+    pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) {
         let mut callee = self.frames.pop();
         let ret_local = Local::new(0);
 
@@ -180,43 +204,64 @@ impl Engine {
             }
         }
 
-        self.free_frame(callee)
+        self.free_frame(callee);
     }
 
-    pub fn call_end(&mut self) -> Vec<Violation> {
+    pub fn call_end(&mut self) {
         let frame = self.frames.pop();
-        self.free_frame(frame)
+        self.free_frame(frame);
     }
 
-    fn free_frame(&mut self, frame: Frame) -> Vec<Violation> {
+    fn free_frame(&mut self, frame: Frame) {
         for id in frame.owned {
             self.tags.remove(&id);
         }
-        frame.violations
     }
 }
 
 impl Engine {
+    /// Tag of pointer `var`, creating a fresh root if it was never seen in
+    /// the current frame (e.g. a parameter passed by an uninstrumented
+    /// caller).
+    fn get_or_create_ptr_tag(&mut self, var: &NamedLocal, site: &Arc<Site>) -> TagId {
+        let frame = self.frames.current();
+        if let Some(&id) = frame.shadow.get(&var.local) {
+            return id;
+        }
+
+        let metadata = var.metadata(site.clone());
+        let tag_id = self.register_tag(
+            Tag {
+                root: TagId::default(),
+                parent: None,
+                invby: None,
+                metadata,
+            },
+            true,
+        );
+
+        let frame = self.frames.current();
+        frame.shadow.insert(var.local, tag_id);
+        tag_id
+    }
+
     pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
         let root_id = self.root(loc, &site, false);
         self.derive(root_id, dst, site);
     }
 
     pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
-        let frame = self.frames.current();
-        let src_tag = frame.shadow[&src.local];
+        let src_tag = self.get_or_create_ptr_tag(&src, &site);
         self.derive(src_tag, dst, site);
     }
 
     pub fn read(&mut self, var: NamedLocal, site: Arc<Site>) {
-        let frame = self.frames.current();
-        let tag_id = frame.shadow[&var.local];
+        let tag_id = self.get_or_create_ptr_tag(&var, &site);
         self.read_tag(tag_id, &site);
     }
 
     pub fn write(&mut self, var: NamedLocal, site: Arc<Site>) {
-        let frame = self.frames.current();
-        let tag_id = frame.shadow[&var.local];
+        let tag_id = self.get_or_create_ptr_tag(&var, &site);
         self.write_tag(tag_id, &site);
     }
 

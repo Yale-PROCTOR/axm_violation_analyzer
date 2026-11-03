@@ -6,7 +6,6 @@ use std::sync::{Mutex, LazyLock, Arc};
 
 mod runtime;
 use runtime::engine::Engine;
-use runtime::violation::Violation;
 use runtime::local::{NamedLocal, Local, Site};
 
 mod logger;
@@ -14,6 +13,18 @@ use logger::Logger;
 
 static ENGINE: LazyLock<Mutex<Engine>> =
     LazyLock::new(|| Mutex::new(Engine::new()));
+
+/// Runs `f` on the engine, then logs every violation it detected. Logging
+/// right away (rather than when a frame is popped) keeps violations raised in
+/// frames that are never popped by an instrumented caller, and survives an
+/// abnormal process exit.
+fn with_engine(f: impl FnOnce(&mut Engine)) {
+    let mut engine = ENGINE.lock().unwrap();
+    f(&mut engine);
+    for violation in &engine.take_violations() {
+        Logger::log_violation(violation);
+    }
+}
 
 macro_rules! define_hook {
     ($name:ident; $( $var:ident ),+ $(,)?) => {
@@ -32,7 +43,7 @@ macro_rules! define_hook {
                 };
             )+
 
-            $crate::ENGINE.lock().unwrap().$name($( $var, )+ ::std::sync::Arc::new(site));
+            $crate::with_engine(|engine| engine.$name($( $var, )+ ::std::sync::Arc::new(site)));
         }
     };
 }
@@ -46,7 +57,7 @@ define_hook!(direct_write; loc);
 
 #[rustc_diagnostic_item = "axm_call_begin"]
 pub fn call_begin(nargs: usize) {
-    ENGINE.lock().unwrap().call_begin(nargs);
+    with_engine(|engine| engine.call_begin(nargs));
 }
 
 #[track_caller]
@@ -59,22 +70,20 @@ pub fn call_ret(dst: (u32, &'static str)) {
     
     let named = NamedLocal { name, local };
 
-    let mut engine = ENGINE.lock().unwrap();
-    log_violations(engine.call_ret(named, site), &mut *engine);
+    with_engine(|engine| engine.call_ret(named, site));
 }
 
 #[rustc_diagnostic_item = "axm_call_end"]
 pub fn call_end() {
-    let mut engine = ENGINE.lock().unwrap();
-    log_violations(engine.call_end(), &mut *engine);
+    with_engine(|engine| engine.call_end());
 }
 
+#[rustc_diagnostic_item = "axm_fn_entry"]
+pub fn fn_entry() {
+    with_engine(|engine| engine.fn_entry());
+}
 
-fn log_violations(violations: Vec<Violation>, engine: &mut Engine) {
-    if !violations.is_empty() {
-        let logger = Logger::new(engine);
-        for violation in &violations {
-            logger.log_violation(violation);
-        }
-    }
+#[rustc_diagnostic_item = "axm_fn_exit"]
+pub fn fn_exit() {
+    with_engine(|engine| engine.fn_exit());
 }
