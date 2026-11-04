@@ -1,42 +1,28 @@
-use super::rewriter::OffsetRewriter;
-use super::hook_sites::HookSites;
 use rustc_span::def_id::DefId;
-use rustc_span::{sym, Symbol};
+use rustc_span::sym;
 use rustc_middle::ty::TyCtxt;
-use rustc_middle::mir::{Body, BinOp};
+use rustc_middle::mir::BinOp;
 
-pub struct ExternRewriter<'tcx, 'a> {
-    tcx: TyCtxt<'tcx>,
-    rewriter: OffsetRewriter<'tcx, 'a>,
-    blacklist: Vec<(Symbol, Symbol)>,
-}
-
-impl<'tcx, 'a> ExternRewriter<'tcx, 'a> {
-    pub fn new(tcx: TyCtxt<'tcx>, body: &'a mut Body<'tcx>) -> Self {
-        Self {
-            tcx,
-            rewriter: OffsetRewriter::new(tcx, body),
-            blacklist: vec![
-                (sym::std, Symbol::intern("lang_start")),
-                (sym::std, Symbol::intern("__rust_begin_short_backtrace")),
-            ]
-        }
+/// Whether the MIR of an external function is rewritten.
+///
+/// Only the standard library's raw pointer and slice APIs are instrumented
+/// (`core::ptr`, `core::slice`, `alloc::slice` and their inherent methods
+/// such as `<*mut T>::offset` or `<[T]>::as_mut_ptr`); rewriting every
+/// monomorphized `core`/`alloc`/`std` function makes compile times explode.
+///
+/// The check uses the structural def path (the defining crate and its first
+/// module), not `def_path_str`, which depends on re-export visibility and can
+/// trigger rustc's trimmed-paths ICE in warning-free crates.
+pub fn is_instrumented(tcx: TyCtxt<'_>, def: DefId) -> bool {
+    if !matches!(tcx.crate_name(def.krate), sym::core | sym::alloc | sym::std) {
+        return false;
     }
 
-    pub fn run(&self, def: DefId) -> HookSites {
-        let Some(item_name) = self.tcx.opt_item_name(def) else {
-            return HookSites::new();
-        };
-
-        let crate_name = self.tcx.crate_name(def.krate);
-        
-        if !self.blacklist.contains(&(crate_name, item_name)) {
-            self.rewriter.run()
-        }
-        else {
-            HookSites::new()
-        }
-    }
+    let path = tcx.def_path(def);
+    matches!(
+        path.data.first().and_then(|segment| segment.data.get_opt_name()),
+        Some(sym::ptr | sym::slice)
+    )
 }
 
 pub fn intrinsic_effect(op: BinOp) -> IntrinsicEffect {

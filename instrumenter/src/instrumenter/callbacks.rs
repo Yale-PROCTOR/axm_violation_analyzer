@@ -1,6 +1,6 @@
 use super::file_loader::VirtualFileLoader;
 use super::rewriter::OffsetRewriter;
-use super::extern_rewriter::ExternRewriter;
+use super::extern_rewriter;
 use super::hooks::HookInjector;
 use rustc_driver::{Callbacks, Compilation};
 use rustc_interface::{DEFAULT_QUERY_PROVIDERS, interface::Compiler, Config};
@@ -27,9 +27,14 @@ impl MirRewriterCallbacks {
 
     
     const EXTERN_MIR: for<'tcx> fn(TyCtxt<'tcx>, DefId) -> &'tcx Body<'tcx> = |tcx, def| {
-        let mut body = (DEFAULT_QUERY_PROVIDERS.extern_queries.optimized_mir)(tcx, def).clone();
-        
-        let hook_sites = ExternRewriter::new(tcx, &mut body).run(def);
+        let body = (DEFAULT_QUERY_PROVIDERS.extern_queries.optimized_mir)(tcx, def);
+        if !extern_rewriter::is_instrumented(tcx, def) {
+            return body;
+        }
+
+        let mut body = body.clone();
+
+        let hook_sites = OffsetRewriter::new(tcx, &mut body).run();
         HookInjector::new(tcx, &mut body).inject(hook_sites);
 
         tcx.arena.alloc(body)
