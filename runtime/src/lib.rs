@@ -2,6 +2,7 @@
 #![allow(internal_features)]
 #![feature(rustc_attrs)]
 
+use std::panic::Location;
 use std::sync::{Mutex, LazyLock, Arc};
 
 mod runtime;
@@ -23,6 +24,9 @@ fn with_engine(f: impl FnOnce(&mut Engine)) {
     f(&mut engine);
     for violation in &engine.take_violations() {
         Logger::log_violation(violation);
+    }
+    for lost in &engine.take_lost_lineage() {
+        Logger::log_lost_lineage(lost);
     }
 }
 
@@ -53,11 +57,12 @@ define_hook!(ptr_copy; dst, src);
 define_hook!(read; var);
 define_hook!(write; var);
 define_hook!(direct_write; loc);
+define_hook!(load; dst);
 
 
 #[rustc_diagnostic_item = "axm_call_begin"]
-pub fn call_begin(nargs: usize) {
-    with_engine(|engine| engine.call_begin(nargs));
+pub fn call_begin(nargs: usize, callee: usize) {
+    with_engine(|engine| engine.call_begin(nargs, callee));
 }
 
 #[track_caller]
@@ -78,9 +83,11 @@ pub fn call_end() {
     with_engine(|engine| engine.call_end());
 }
 
+#[track_caller]
 #[rustc_diagnostic_item = "axm_fn_entry"]
-pub fn fn_entry() {
-    with_engine(|engine| engine.fn_entry());
+pub fn fn_entry(nargs: usize, extern_abi: usize) {
+    let location = Location::caller();
+    with_engine(|engine| engine.fn_entry(nargs, extern_abi != 0, location));
 }
 
 #[rustc_diagnostic_item = "axm_fn_exit"]

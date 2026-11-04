@@ -1,12 +1,50 @@
 use super::tag::TagId;
 use super::local::Local;
+use super::violation::{Origin, Reason};
 use std::collections::{HashMap, HashSet};
+
+/// What a call site calls (the `callee` argument of `call_begin`). Must
+/// match the encoding in the instrumenter's rewriter.
+#[derive(Clone, Copy)]
+pub(super) enum CalleeKind {
+    Instrumented,
+    Foreign,
+    Uninstrumented,
+    Indirect,
+}
+
+impl CalleeKind {
+    pub(super) fn from_code(code: usize) -> Self {
+        match code {
+            0 => Self::Instrumented,
+            1 => Self::Foreign,
+            2 => Self::Uninstrumented,
+            _ => Self::Indirect,
+        }
+    }
+
+    /// Why a value returned by this callee without a tag has none, when the
+    /// callee did not record it itself.
+    pub(super) fn untracked_return(self) -> Reason {
+        match self {
+            Self::Instrumented => Reason::Unknown,
+            Self::Foreign => Reason::ForeignCall,
+            Self::Uninstrumented => Reason::UninstrumentedCall,
+            Self::Indirect => Reason::IndirectCall,
+        }
+    }
+}
 
 pub(super) struct Frame {
     pub args_left: usize,
     pub shadow: HashMap<Local, TagId>,
     pub roots: HashMap<Local, TagId>,
     pub owned: HashSet<TagId>,
+    /// Why each local without a `shadow` tag has none. A local is in at most
+    /// one of `shadow` and `origins`.
+    pub origins: HashMap<Local, Origin>,
+    /// Callee of the call that pushed this frame.
+    pub callee: CalleeKind,
     /// Pushed by an instrumented caller's `call_begin`, not yet claimed by
     /// the callee's `fn_entry`.
     pub pending: bool,
@@ -16,12 +54,14 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    fn new(args_left: usize, pending: bool, foreign: bool) -> Self {
+    fn new(args_left: usize, callee: CalleeKind, pending: bool, foreign: bool) -> Self {
         Self {
             args_left,
             shadow: HashMap::new(),
             roots: HashMap::new(),
             owned: HashSet::new(),
+            origins: HashMap::new(),
+            callee,
             pending,
             foreign,
         }
@@ -30,23 +70,33 @@ impl Frame {
     pub(super) fn bind(&mut self) {
         self.args_left = self.args_left.saturating_sub(1);
     }
+
+    pub(super) fn track(&mut self, local: Local, tag: TagId) {
+        self.origins.remove(&local);
+        self.shadow.insert(local, tag);
+    }
+
+    pub(super) fn untrack(&mut self, local: Local, origin: Origin) {
+        self.shadow.remove(&local);
+        self.origins.insert(local, origin);
+    }
 }
 
 pub(super) struct Frames(Vec<Frame>);
 
 impl Frames {
     pub(super) fn new() -> Self {
-        Self(vec![Frame::new(0, false, false)])
+        Self(vec![Frame::new(0, CalleeKind::Instrumented, false, false)])
     }
 
     /// Frame for a call emitted by instrumented code (`call_begin`).
-    pub(super) fn push(&mut self, args_left: usize) {
-        self.0.push(Frame::new(args_left, true, false));
+    pub(super) fn push(&mut self, args_left: usize, callee: CalleeKind) {
+        self.0.push(Frame::new(args_left, callee, true, false));
     }
 
     /// Frame for an instrumented function entered from uninstrumented code.
     pub(super) fn push_foreign(&mut self) {
-        self.0.push(Frame::new(0, false, true));
+        self.0.push(Frame::new(0, CalleeKind::Indirect, false, true));
     }
 
     pub(super) fn pop(&mut self) -> Frame {

@@ -1,8 +1,9 @@
 use super::tag::{Tag, TagId};
 use super::local::{NamedLocal, Site, Local};
-use super::violation::{ActionKind, Violation};
-use super::frames::{Frames, Frame};
+use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
+use super::frames::{CalleeKind, Frames, Frame};
 use std::collections::{HashMap, HashSet};
+use std::panic::Location;
 use std::sync::Arc;
 
 pub struct Engine {
@@ -15,6 +16,10 @@ pub struct Engine {
     frames: Frames,
     /// Violations detected since the last `take_violations`.
     violations: Vec<Violation>,
+    /// Lineage losses detected since the last `take_lost_lineage`.
+    lost_lineage: Vec<LostLineage>,
+    /// Origins already reported as lost lineage.
+    reported: HashSet<(Reason, &'static Location<'static>)>,
 }
 
 impl Engine {
@@ -25,11 +30,17 @@ impl Engine {
             valid_by_root: HashMap::new(),
             frames: Frames::new(),
             violations: Vec::new(),
+            lost_lineage: Vec::new(),
+            reported: HashSet::new(),
         }
     }
 
     pub fn take_violations(&mut self) -> Vec<Violation> {
         std::mem::take(&mut self.violations)
+    }
+
+    pub fn take_lost_lineage(&mut self) -> Vec<LostLineage> {
+        std::mem::take(&mut self.lost_lineage)
     }
 }
 
@@ -93,7 +104,7 @@ impl Engine {
         }, false);
 
         let frame = self.frames.top();
-        frame.shadow.insert(dst.local, derived_tag);
+        frame.track(dst.local, derived_tag);
         frame.bind();
     }
 
@@ -161,20 +172,33 @@ impl Engine {
 }
 
 impl Engine {
-    pub fn call_begin(&mut self, nargs: usize) {
-        self.frames.push(nargs);
+    /// `callee` is the instrumenter's encoding of `CalleeKind`.
+    pub fn call_begin(&mut self, nargs: usize, callee: usize) {
+        self.frames.push(nargs, CalleeKind::from_code(callee));
     }
 
     /// Entry of an instrumented function. Claims the frame pushed by an
     /// instrumented caller's `call_begin`; otherwise the caller is not
     /// instrumented (FFI, function pointer, uninstrumented std code) and the
     /// function gets a fresh frame of its own.
-    pub fn fn_entry(&mut self) {
+    ///
+    /// An instrumented caller binds every parameter before the call; the
+    /// parameters left unbound come from uninstrumented code.
+    pub fn fn_entry(&mut self, arg_count: usize, extern_abi: bool, location: &'static Location<'static>) {
         let top = self.frames.top();
         if top.pending {
             top.pending = false;
         } else {
             self.frames.push_foreign();
+        }
+
+        let reason = if extern_abi { Reason::ExternParam } else { Reason::Param };
+        let frame = self.frames.top();
+        for index in 1..=arg_count {
+            let param = Local::new(index as u32);
+            if !frame.shadow.contains_key(&param) && !frame.origins.contains_key(&param) {
+                frame.untrack(param, Origin { reason, location });
+            }
         }
     }
 
@@ -200,7 +224,13 @@ impl Engine {
                 self.derive(ret, dst, site);
             }
             _ => {
-                self.frames.top().shadow.remove(&dst.local);
+                // An instrumented callee records why its return value is
+                // untracked; otherwise the callee kind tells.
+                let origin = callee.origins.get(&ret_local).copied().unwrap_or(Origin {
+                    reason: callee.callee.untracked_return(),
+                    location: site.location,
+                });
+                self.frames.top().untrack(dst.local, origin);
             }
         }
 
@@ -224,14 +254,19 @@ impl Engine {
 }
 
 impl Engine {
-    /// Tag of pointer `var`, creating a fresh root if it was never seen in
-    /// the current frame (e.g. a parameter passed by an uninstrumented
-    /// caller).
+    /// Tag of pointer `var`, creating a fresh root (and reporting the lost
+    /// lineage) if its value is untracked in the current frame.
     fn get_or_create_ptr_tag(&mut self, var: &NamedLocal, site: &Arc<Site>) -> TagId {
         let frame = self.frames.current();
         if let Some(&id) = frame.shadow.get(&var.local) {
             return id;
         }
+
+        let origin = frame.origins.get(&var.local).copied().unwrap_or(Origin {
+            reason: Reason::Unknown,
+            location: site.location,
+        });
+        self.report_lost_lineage(var.name, origin, site);
 
         let metadata = var.metadata(site.clone());
         let tag_id = self.register_tag(
@@ -244,9 +279,25 @@ impl Engine {
             true,
         );
 
-        let frame = self.frames.current();
-        frame.shadow.insert(var.local, tag_id);
+        self.frames.current().track(var.local, tag_id);
         tag_id
+    }
+
+    fn report_lost_lineage(&mut self, name: &'static str, origin: Origin, first_use: &Arc<Site>) {
+        if origin.reason == Reason::ExternParam {
+            return;
+        }
+        if self.reported.insert((origin.reason, origin.location)) {
+            self.lost_lineage.push(LostLineage { name, origin, first_use: first_use.clone() });
+        }
+    }
+
+    /// `loc` is assigned a value that is not derived from a tracked pointer:
+    /// any tag it held is stale.
+    fn assign_untracked(&mut self, loc: NamedLocal, site: Arc<Site>, reason: Reason) {
+        let root_id = self.root(loc, &site, true);
+        self.write_tag(root_id, &site);
+        self.frames.top().untrack(loc.local, Origin { reason, location: site.location });
     }
 
     pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
@@ -270,7 +321,11 @@ impl Engine {
     }
 
     pub fn direct_write(&mut self, loc: NamedLocal, site: Arc<Site>) {
-        let root_id = self.root(loc, &site, true);
-        self.write_tag(root_id, &site);
+        self.assign_untracked(loc, site, Reason::Assign);
+    }
+
+    /// `x = *p`: the value read from memory has no tag.
+    pub fn load(&mut self, dst: NamedLocal, site: Arc<Site>) {
+        self.assign_untracked(dst, site, Reason::Load);
     }
 }

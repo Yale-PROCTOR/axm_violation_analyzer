@@ -1,4 +1,5 @@
 use super::local::{Site, Metadata};
+use std::panic::Location;
 use std::sync::Arc;
 
 pub struct Violation {
@@ -17,6 +18,50 @@ impl Violation {
             tag, access, site, by_metadata, by_site
         }
     }
+}
+
+/// Why a local holds a value without a tag, recorded where the value is
+/// produced.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+pub enum Reason {
+    /// Read from memory (`x = *p`, `x = (*s).f`): pointers stored in memory
+    /// carry no tag.
+    Load,
+    /// Assigned by a statement not classified as a pointer derivation (e.g.
+    /// a copy of a generic `T`, an aggregate, an integer).
+    Assign,
+    /// Returned by a foreign (C) function. A fresh root is correct for
+    /// allocators, not for functions returning a pointer into an argument.
+    ForeignCall,
+    /// Returned by a Rust function whose MIR is not rewritten.
+    UninstrumentedCall,
+    /// Returned by a callee not known statically, which was not rewritten.
+    IndirectCall,
+    /// Parameter of a Rust-ABI function entered from uninstrumented code
+    /// (e.g. a whitelisted function or a closure called from std).
+    Param,
+    /// Parameter of a non-Rust-ABI function entered from uninstrumented
+    /// code (FFI entry point). Expected, not reported.
+    ExternParam,
+    /// No hook defined the local.
+    Unknown,
+}
+
+#[derive(Clone, Copy)]
+pub struct Origin {
+    pub reason: Reason,
+    /// Where the untracked value was produced.
+    pub location: &'static Location<'static>,
+}
+
+/// A pointer that got a fresh root because its value had no tag: reads and
+/// writes through it are not checked against its real lineage. Reported
+/// once per origin site and reason.
+pub struct LostLineage {
+    pub name: &'static str,
+    pub origin: Origin,
+    /// First use of the pointer, where the fresh root was created.
+    pub first_use: Arc<Site>,
 }
 
 pub enum ActionKind {
