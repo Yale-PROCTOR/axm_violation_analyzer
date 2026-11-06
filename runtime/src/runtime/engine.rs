@@ -230,10 +230,14 @@ impl Engine {
             return;
         }
 
-        let (root, metadata) = {
-            let tag = &self.tags[&tag_id];
-            (tag.root, tag.metadata.clone())
-        };
+        let root = self.tags[&tag_id].root;
+
+        // The writer is valid, so it is in its root's valid set: with no
+        // other valid tag there, there is nothing to invalidate. This is the
+        // case of every scalar local, and of a pointer with no live sibling.
+        if self.valid_by_root.get(&root).is_none_or(|valid| valid.len() <= 1) {
+            return;
+        }
 
         let lineage = self.lineage(tag_id);
         let mut invalid_tags = Vec::new();
@@ -245,6 +249,10 @@ impl Engine {
             });
         }
 
+        if invalid_tags.is_empty() {
+            return;
+        }
+        let metadata = self.tags[&tag_id].metadata.clone();
         for id in invalid_tags {
             if let Some(other) = self.tags.get_mut(&id) {
                 other.invalidate(metadata.clone(), site.clone());
