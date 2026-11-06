@@ -1,8 +1,9 @@
 use super::tag::{Tag, TagId};
 use super::local::{NamedLocal, Site, Local};
-use super::violation::{ActionKind, Violation};
-use super::frames::{Frames, Frame};
+use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
+use super::frames::{CalleeKind, Frames, Frame};
 use std::collections::{HashMap, HashSet};
+use std::panic::Location;
 use std::sync::Arc;
 
 pub struct Engine {
@@ -11,6 +12,8 @@ pub struct Engine {
     valid_by_root: HashMap<TagId, HashSet<TagId>>,
     frames: Frames,
     violations: Vec<Violation>,
+    lost_lineage: Vec<LostLineage>,
+    reported: HashSet<(Reason, &'static Location<'static>)>,
 }
 
 impl Engine {
@@ -21,11 +24,17 @@ impl Engine {
             valid_by_root: HashMap::new(),
             frames: Frames::new(),
             violations: Vec::new(),
+            lost_lineage: Vec::new(),
+            reported: HashSet::new(),
         }
     }
 
     pub fn take_violations(&mut self) -> Vec<Violation> {
         std::mem::take(&mut self.violations)
+    }
+
+    pub fn take_lost_lineage(&mut self) -> Vec<LostLineage> {
+        std::mem::take(&mut self.lost_lineage)
     }
 }
 
@@ -89,7 +98,7 @@ impl Engine {
         }, false);
 
         let frame = self.frames.top();
-        frame.shadow.insert(dst.local, derived_tag);
+        frame.track(dst.local, derived_tag);
         frame.bind();
     }
 
@@ -156,16 +165,25 @@ impl Engine {
 }
 
 impl Engine {
-    pub fn call_begin(&mut self, nargs: usize) {
-        self.frames.push(nargs);
+    pub fn call_begin(&mut self, nargs: usize, callee: usize) {
+        self.frames.push(nargs, CalleeKind::from_code(callee));
     }
 
-    pub fn fn_entry(&mut self) {
+    pub fn fn_entry(&mut self, arg_count: usize, extern_abi: bool, location: &'static Location<'static>) {
         let top = self.frames.top();
         if top.pending {
             top.pending = false;
         } else {
             self.frames.push_foreign();
+        }
+
+        let reason = if extern_abi { Reason::ExternParam } else { Reason::Param };
+        let frame = self.frames.top();
+        for index in 1..=arg_count {
+            let param = Local::new(index as u32);
+            if !frame.shadow.contains_key(&param) && !frame.origins.contains_key(&param) {
+                frame.untrack(param, Origin { reason, location });
+            }
         }
     }
 
@@ -188,7 +206,11 @@ impl Engine {
                 self.derive(ret, dst, site);
             }
             _ => {
-                self.frames.top().shadow.remove(&dst.local);
+                let origin = callee.origins.get(&ret_local).copied().unwrap_or(Origin {
+                    reason: callee.callee.untracked_return(),
+                    location: site.location,
+                });
+                self.frames.top().untrack(dst.local, origin);
             }
         }
 
@@ -218,6 +240,12 @@ impl Engine {
             return id;
         }
 
+        let origin = frame.origins.get(&var.local).copied().unwrap_or(Origin {
+            reason: Reason::Unknown,
+            location: site.location,
+        });
+        self.report_lost_lineage(var.name, origin, site);
+
         let metadata = var.metadata(site.clone());
         let tag_id = self.register_tag(
             Tag {
@@ -229,9 +257,23 @@ impl Engine {
             true,
         );
 
-        let frame = self.frames.current();
-        frame.shadow.insert(var.local, tag_id);
+        self.frames.current().track(var.local, tag_id);
         tag_id
+    }
+
+    fn report_lost_lineage(&mut self, name: &'static str, origin: Origin, first_use: &Arc<Site>) {
+        if origin.reason == Reason::ExternParam {
+            return;
+        }
+        if self.reported.insert((origin.reason, origin.location)) {
+            self.lost_lineage.push(LostLineage { name, origin, first_use: first_use.clone() });
+        }
+    }
+
+    fn assign_untracked(&mut self, loc: NamedLocal, site: Arc<Site>, reason: Reason) {
+        let root_id = self.root(loc, &site, true);
+        self.write_tag(root_id, &site);
+        self.frames.top().untrack(loc.local, Origin { reason, location: site.location });
     }
 
     pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
@@ -255,7 +297,10 @@ impl Engine {
     }
 
     pub fn direct_write(&mut self, loc: NamedLocal, site: Arc<Site>) {
-        let root_id = self.root(loc, &site, true);
-        self.write_tag(root_id, &site);
+        self.assign_untracked(loc, site, Reason::Assign);
+    }
+
+    pub fn load(&mut self, dst: NamedLocal, site: Arc<Site>) {
+        self.assign_untracked(dst, site, Reason::Load);
     }
 }

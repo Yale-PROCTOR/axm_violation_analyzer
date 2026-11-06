@@ -11,6 +11,7 @@ impl Local {
     }
 }
 
+#[derive(Clone, Copy)]
 pub struct NamedLocal {
     pub name: &'static str,
     pub local: Local,

@@ -47,7 +47,7 @@ pub(super) struct HookSite {
 
 pub(super) enum ArgsKind {
     Identity(Vec<NamedLocal>),
-    NumArgs(usize),
+    Consts(Vec<usize>),
 }
 
 impl HookSite {

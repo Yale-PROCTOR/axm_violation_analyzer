@@ -1,6 +1,9 @@
 use serde::Serialize;
 
-use super::{RuntimeViolation, RuntimeSite, RuntimeMetadata, RuntimeActionKind};
+use super::{
+    RuntimeActionKind, RuntimeLostLineage, RuntimeMetadata, RuntimeReason, RuntimeSite,
+    RuntimeViolation,
+};
 
 #[derive(Serialize)]
 pub(super) struct Violation {
@@ -82,6 +85,57 @@ impl Tag {
     fn from_metadata(metadata: &RuntimeMetadata) -> Self {
         Self {
             metadata: Metadata::from(metadata),
+        }
+    }
+}
+
+#[derive(Serialize)]
+pub(super) struct LostLineage {
+    reason: Reason,
+    name: String,
+    site: Location,
+    first_use: Site,
+}
+
+#[derive(Serialize)]
+enum Reason {
+    Load,
+    Assign,
+    ForeignCall,
+    UninstrumentedCall,
+    IndirectCall,
+    Param,
+    Unknown,
+}
+
+#[derive(Serialize)]
+struct Location {
+    file: String,
+    line: u32,
+    column: u32,
+}
+
+impl LostLineage {
+    pub(super) fn from_lost_lineage(lost: &RuntimeLostLineage) -> Self {
+        let location = lost.origin.location;
+        Self {
+            reason: match lost.origin.reason {
+                RuntimeReason::Load => Reason::Load,
+                RuntimeReason::Assign => Reason::Assign,
+                RuntimeReason::ForeignCall => Reason::ForeignCall,
+                RuntimeReason::UninstrumentedCall => Reason::UninstrumentedCall,
+                RuntimeReason::IndirectCall => Reason::IndirectCall,
+                RuntimeReason::Param => Reason::Param,
+                // Never reported by the engine.
+                RuntimeReason::ExternParam | RuntimeReason::Unknown => Reason::Unknown,
+            },
+            name: lost.name.to_string(),
+            site: Location {
+                file: location.file().to_string(),
+                line: location.line(),
+                column: location.column(),
+            },
+            first_use: Site::from(&*lost.first_use),
         }
     }
 }

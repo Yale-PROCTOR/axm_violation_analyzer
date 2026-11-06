@@ -87,11 +87,14 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
                         })
                         .collect()
                 },
-                ArgsKind::NumArgs(nargs) => {
-                    let operand = self.nargs_operand(*nargs);
-                    vec![
-                        Spanned { node: operand, span }
-                    ]
+                ArgsKind::Consts(values) => {
+                    values
+                        .iter()
+                        .map(|&value| {
+                            let operand = self.uint_operand(self.tcx.types.usize, value as u128);
+                            Spanned { node: operand, span }
+                        })
+                        .collect()
                 }
             };
 
@@ -143,11 +146,6 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         });
 
         Operand::Move(Place::from(tmp))
-    }
-
-    fn nargs_operand(&mut self, nargs: usize) -> Operand<'tcx> {
-        let tcx = self.tcx;
-        self.uint_operand(tcx.types.usize, nargs as u128)
     }
 
     fn str_operand(&self, s: &str) -> Operand<'tcx> {

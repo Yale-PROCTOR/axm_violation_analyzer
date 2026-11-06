@@ -1,6 +1,8 @@
 use super::hook_sites::{HookSites, HookSite, ArgsKind};
 use super::named_local::NamedLocal;
-use super::extern_rewriter::{intrinsic_effect, IntrinsicEffect};
+use super::extern_rewriter::{intrinsic_effect, instrument_def, IntrinsicEffect};
+use rustc_abi::ExternAbi;
+use rustc_hir::def::DefKind;
 use rustc_middle::mir::{
     BasicBlockData, Body, Operand, Rvalue, Statement, StatementKind, ProjectionElem, Place,
     Terminator, TerminatorKind, Local, START_BLOCK,
@@ -8,6 +10,13 @@ use rustc_middle::mir::{
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
 use rustc_span::{Span, Symbol};
+
+mod callee {
+    pub const INSTRUMENTED: usize = 0;
+    pub const FOREIGN: usize = 1;
+    pub const UNINSTRUMENTED: usize = 2;
+    pub const INDIRECT: usize = 3;
+}
 
 pub struct OffsetRewriter<'tcx, 'a> {
     tcx: TyCtxt<'tcx>,
@@ -18,6 +27,7 @@ pub struct OffsetRewriter<'tcx, 'a> {
     fn_exit: DefId,
     addr_of: DefId,
     ptr_copy: DefId,
+    load: DefId,
     read: DefId,
     write: DefId,
     direct_write: DefId,
@@ -40,6 +50,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             fn_exit: resolve("axm_fn_exit"),
             addr_of: resolve("axm_addr_of"),
             ptr_copy: resolve("axm_ptr_copy"),
+            load: resolve("axm_load"),
             read: resolve("axm_read"),
             write: resolve("axm_write"),
             direct_write: resolve("axm_direct_write"),
@@ -53,7 +64,12 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             sites.next_site(bb_idx);
 
             if bb_idx == START_BLOCK {
-                sites.push(self.hooksite_id(self.fn_entry, vec![], None, self.body.span));
+                let extern_abi = self.has_extern_abi() as usize;
+                sites.push(Self::hooksite_consts(
+                    self.fn_entry,
+                    vec![self.body.arg_count, extern_abi],
+                    self.body.span,
+                ));
             }
 
             for stmt in &bb_data.statements {
@@ -99,7 +115,8 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
 
         match &terminator.kind {
             TerminatorKind::Call { func, args, destination, .. } => {
-                sites.push(Self::hooksite_nargs(self.call_begin, args.len(), span));
+                let callee = self.callee_kind(func);
+                sites.push(Self::hooksite_consts(self.call_begin, vec![args.len(), callee], span));
 
                 args
                     .iter()
@@ -185,7 +202,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             // x = *p
             Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
                 sites.push(self.hooksite_id(self.read, vec![src.local], None, span));
-                sites.push(self.hooksite_id(self.direct_write, vec![place.local], func, span));
+                sites.push(self.hooksite_id(self.load, vec![place.local], func, span));
             }
 
             // p = q
@@ -250,8 +267,37 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             })
     }
 
-    fn hooksite_nargs(hook_fn: DefId, nargs: usize, span: Span) -> HookSite {
-        HookSite::new(hook_fn, ArgsKind::NumArgs(nargs), span)
+    fn has_extern_abi(&self) -> bool {
+        let def = self.body.source.def_id();
+        matches!(self.tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
+            && self.tcx.fn_sig(def).skip_binder().abi() != ExternAbi::Rust
+    }
+
+    fn callee_kind(&self, func: &Operand<'tcx>) -> usize {
+        let tcx = self.tcx;
+        let ty::FnDef(def, args) = *func.ty(&self.body.local_decls, tcx).kind() else {
+            return callee::INDIRECT;
+        };
+
+        if tcx.is_foreign_item(def) {
+            return callee::FOREIGN;
+        }
+
+        let typing_env = ty::TypingEnv::post_analysis(tcx, self.body.source.def_id());
+        match ty::Instance::try_resolve(tcx, typing_env, def, args) {
+            Ok(Some(instance)) => match instance.def {
+                ty::InstanceKind::Item(def) if def.is_local() || instrument_def(tcx, def) => {
+                    callee::INSTRUMENTED
+                }
+                ty::InstanceKind::Virtual(..) => callee::INDIRECT,
+                _ => callee::UNINSTRUMENTED,
+            },
+            _ => callee::INDIRECT,
+        }
+    }
+
+    fn hooksite_consts(hook_fn: DefId, values: Vec<usize>, span: Span) -> HookSite {
+        HookSite::new(hook_fn, ArgsKind::Consts(values), span)
     }
 
     fn hooksite_id(&self, hook_fn: DefId, args: Vec<Local>, mut func: Option<&Operand<'tcx>>, span: Span) -> HookSite {
