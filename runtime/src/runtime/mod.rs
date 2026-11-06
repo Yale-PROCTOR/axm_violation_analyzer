@@ -3,3 +3,4 @@ pub mod violation;
 pub mod local;
 pub mod engine;
 pub mod frames;
+mod hash;

@@ -1,7 +1,7 @@
 use super::tag::TagId;
 use super::local::Local;
 use super::violation::{Origin, Reason};
-use std::collections::HashMap;
+use super::hash::FastMap;
 
 /// What a call site calls (the `callee` argument of `call_begin`). Must
 /// match the encoding in the instrumenter's rewriter.
@@ -37,11 +37,11 @@ impl CalleeKind {
 
 pub(super) struct Frame {
     pub args_left: usize,
-    pub shadow: HashMap<Local, TagId>,
-    pub roots: HashMap<Local, TagId>,
+    pub shadow: FastMap<Local, TagId>,
+    pub roots: FastMap<Local, TagId>,
     /// Why each local without a `shadow` tag has none. A local is in at most
     /// one of `shadow` and `origins`.
-    pub origins: HashMap<Local, Origin>,
+    pub origins: FastMap<Local, Origin>,
     /// Callee of the call that pushed this frame.
     pub callee: CalleeKind,
     /// Pushed by an instrumented caller's `call_begin`, not yet claimed by
@@ -56,9 +56,9 @@ impl Frame {
     fn new(args_left: usize, callee: CalleeKind, pending: bool, foreign: bool) -> Self {
         Self {
             args_left,
-            shadow: HashMap::new(),
-            roots: HashMap::new(),
-            origins: HashMap::new(),
+            shadow: FastMap::default(),
+            roots: FastMap::default(),
+            origins: FastMap::default(),
             callee,
             pending,
             foreign,

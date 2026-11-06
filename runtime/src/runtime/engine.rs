@@ -2,17 +2,18 @@ use super::tag::{Tag, TagId};
 use super::local::{NamedLocal, Site, Local};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
 use super::frames::{CalleeKind, Frames, Frame};
-use std::collections::{HashMap, HashSet};
+use super::hash::{FastMap, FastSet};
+use std::collections::HashSet;
 use std::panic::Location;
 use std::sync::Arc;
 
 pub struct Engine {
     next_tag_id: TagId,
-    tags: HashMap<TagId, Tag>,
+    tags: FastMap<TagId, Tag>,
     /// Valid tags of each root. A write can only invalidate tags sharing its
     /// root, and an invalidated tag never becomes valid again, so this is the
     /// complete set of candidates for invalidation.
-    valid_by_root: HashMap<TagId, HashSet<TagId>>,
+    valid_by_root: FastMap<TagId, FastSet<TagId>>,
     frames: Frames,
     /// Violations detected since the last `take_violations`.
     violations: Vec<Violation>,
@@ -26,8 +27,8 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             next_tag_id: TagId::default(),
-            tags: HashMap::new(),
-            valid_by_root: HashMap::new(),
+            tags: FastMap::default(),
+            valid_by_root: FastMap::default(),
             frames: Frames::new(),
             violations: Vec::new(),
             lost_lineage: Vec::new(),
@@ -199,8 +200,9 @@ impl Engine {
 
     /// `tag_id` and all its ancestors that a frame entry still holds, and
     /// the root (the others are unreachable: see `live_parent`).
-    fn lineage(&mut self, tag_id: TagId) -> HashSet<TagId> {
-        let mut lineage = HashSet::from([tag_id]);
+    fn lineage(&mut self, tag_id: TagId) -> FastSet<TagId> {
+        let mut lineage = FastSet::default();
+        lineage.insert(tag_id);
         let mut current = tag_id;
         while let Some(parent) = self.live_parent(current) {
             lineage.insert(parent);
