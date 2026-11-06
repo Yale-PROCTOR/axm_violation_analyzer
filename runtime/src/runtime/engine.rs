@@ -2,12 +2,13 @@ use super::tag::{Tag, TagId};
 use super::local::{NamedLocal, Site, Local};
 use super::violation::{ActionKind, Violation};
 use super::frames::{Frames, Frame};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 pub struct Engine {
     next_tag_id: TagId,
     tags: HashMap<TagId, Tag>,
+    valid_by_root: HashMap<TagId, HashSet<TagId>>,
     frames: Frames,
     violations: Vec<Violation>,
 }
@@ -17,6 +18,7 @@ impl Engine {
         Self {
             next_tag_id: TagId::default(),
             tags: HashMap::new(),
+            valid_by_root: HashMap::new(),
             frames: Frames::new(),
             violations: Vec::new(),
         }
@@ -33,6 +35,9 @@ impl Engine {
         
         if set_root { 
             tag.root = tag_id;
+        }
+        if tag.is_valid() {
+            self.valid_by_root.entry(tag.root).or_default().insert(tag_id);
         }
         self.tags.insert(tag_id, tag);
         tag_id
@@ -102,15 +107,8 @@ impl Engine {
         }
     }
 
-    fn is_ancestor(&self, tag_id: TagId, other_id: TagId) -> bool {
-        let mut current = Some(other_id);
-        while let Some(current_tag) = current {
-            if current_tag == tag_id {
-                return true;
-            }
-            current = self.tags[&current_tag].parent;
-        }
-        false
+    fn lineage(&self, tag_id: TagId) -> HashSet<TagId> {
+        std::iter::successors(Some(tag_id), |id| self.tags[id].parent).collect()
     }
 
     fn access(&mut self, tag_id: TagId, site: &Arc<Site>, action: ActionKind) -> bool {
@@ -139,17 +137,15 @@ impl Engine {
             (tag.root, tag.metadata.clone())
         };
 
-        let invalid_tags: Vec<TagId> = self.tags
-            .iter()
-            .filter(|&(&other_id, other)| {
-                other_id != tag_id
-                    && other.is_valid()
-                    && other.root == root
-                    && !self.is_ancestor(other_id, tag_id)
-            })
-            .map(|(&other_id, _)| other_id)
-            .collect();
+        let lineage = self.lineage(tag_id);
+        let mut invalid_tags = Vec::new();
 
+        if let Some(valid) = self.valid_by_root.get_mut(&root) {
+            valid.retain(|id| lineage.contains(id) || {
+                invalid_tags.push(*id);
+                false
+            });
+        }
 
         for id in invalid_tags {
             if let Some(other) = self.tags.get_mut(&id) {
@@ -206,7 +202,11 @@ impl Engine {
 
     fn free_frame(&mut self, frame: Frame) {
         for id in frame.owned {
-            self.tags.remove(&id);
+            if let Some(tag) = self.tags.remove(&id) {
+                if let Some(valid) = self.valid_by_root.get_mut(&tag.root) {
+                    valid.remove(&id);
+                }
+            }
         }
     }
 }
