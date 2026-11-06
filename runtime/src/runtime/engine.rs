@@ -164,6 +164,22 @@ impl Engine {
         self.frames.push(nargs);
     }
 
+    pub fn fn_entry(&mut self) {
+        let top = self.frames.top();
+        if top.pending {
+            top.pending = false;
+        } else {
+            self.frames.push_foreign();
+        }
+    }
+
+    pub fn fn_exit(&mut self) {
+        if self.frames.top().foreign {
+            let frame = self.frames.pop();
+            self.free_frame(frame);
+        }
+    }
+
     pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) {
         let mut callee = self.frames.pop();
         let ret_local = Local::new(0);
@@ -196,26 +212,45 @@ impl Engine {
 }
 
 impl Engine {
+    fn get_or_create_ptr_tag(&mut self, var: &NamedLocal, site: &Arc<Site>) -> TagId {
+        let frame = self.frames.current();
+        if let Some(&id) = frame.shadow.get(&var.local) {
+            return id;
+        }
+
+        let metadata = var.metadata(site.clone());
+        let tag_id = self.register_tag(
+            Tag {
+                root: TagId::default(),
+                parent: None,
+                invby: None,
+                metadata,
+            },
+            true,
+        );
+
+        let frame = self.frames.current();
+        frame.shadow.insert(var.local, tag_id);
+        tag_id
+    }
+
     pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
         let root_id = self.root(loc, &site, false);
         self.derive(root_id, dst, site);
     }
 
     pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
-        let frame = self.frames.current();
-        let src_tag = frame.shadow[&src.local];
+        let src_tag = self.get_or_create_ptr_tag(&src, &site);
         self.derive(src_tag, dst, site);
     }
 
     pub fn read(&mut self, var: NamedLocal, site: Arc<Site>) {
-        let frame = self.frames.current();
-        let tag_id = frame.shadow[&var.local];
+        let tag_id = self.get_or_create_ptr_tag(&var, &site);
         self.read_tag(tag_id, &site);
     }
 
     pub fn write(&mut self, var: NamedLocal, site: Arc<Site>) {
-        let frame = self.frames.current();
-        let tag_id = frame.shadow[&var.local];
+        let tag_id = self.get_or_create_ptr_tag(&var, &site);
         self.write_tag(tag_id, &site);
     }
 

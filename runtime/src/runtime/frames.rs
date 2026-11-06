@@ -1,5 +1,4 @@
 use super::tag::TagId;
-use super::violation::Violation;
 use super::local::Local;
 use std::collections::{HashMap, HashSet};
 
@@ -8,15 +7,19 @@ pub(super) struct Frame {
     pub shadow: HashMap<Local, TagId>,
     pub roots: HashMap<Local, TagId>,
     pub owned: HashSet<TagId>,
+    pub pending: bool,
+    pub foreign: bool,
 }
 
 impl Frame {
-    pub(super) fn new(args_left: usize) -> Self {
+    fn new(args_left: usize, pending: bool, foreign: bool) -> Self {
         Self {
             args_left,
             shadow: HashMap::new(),
             roots: HashMap::new(),
             owned: HashSet::new(),
+            pending,
+            foreign,
         }
     }
 
@@ -25,15 +28,19 @@ impl Frame {
     }
 }
 
-pub(super) struct Frames(pub(super) Vec<Frame>);
+pub(super) struct Frames(Vec<Frame>);
 
 impl Frames {
     pub(super) fn new() -> Self {
-        Self(vec![Frame::new(0)])
+        Self(vec![Frame::new(0, false, false)])
     }
 
     pub(super) fn push(&mut self, args_left: usize) {
-        self.0.push(Frame::new(args_left));
+        self.0.push(Frame::new(args_left, true, false));
+    }
+
+    pub(super) fn push_foreign(&mut self) {
+        self.0.push(Frame::new(0, false, true));
     }
 
     pub(super) fn pop(&mut self) -> Frame {

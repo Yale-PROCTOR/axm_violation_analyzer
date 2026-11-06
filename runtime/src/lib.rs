@@ -67,6 +67,16 @@ pub fn call_end() {
     with_engine(|engine| engine.call_end());
 }
 
+#[rustc_diagnostic_item = "axm_fn_entry"]
+pub fn fn_entry() {
+    with_engine(|engine| engine.fn_entry());
+}
+
+#[rustc_diagnostic_item = "axm_fn_exit"]
+pub fn fn_exit() {
+    with_engine(|engine| engine.fn_exit());
+}
+
 
 fn with_engine(f: impl FnOnce(&mut Engine)) {
     let mut engine = ENGINE.lock().unwrap();
