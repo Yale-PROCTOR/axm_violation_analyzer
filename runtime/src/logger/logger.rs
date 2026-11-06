@@ -5,22 +5,14 @@ use std::io::{self, BufWriter, Write};
 use std::sync::LazyLock;
 use serde::Serialize;
 
-use crate::runtime::engine::Engine;
-
 use super::report::Violation;
 use super::RuntimeViolation;
 
-pub struct Logger<'a> {
-    engine: &'a Engine,
-}
+pub struct Logger;
 
-impl<'a> Logger<'a> {
-    pub fn new(engine: &'a Engine) -> Self {
-        Self { engine }
-    }
-
-    pub fn log_violation(&self, violation: &RuntimeViolation) {
-        let report = Violation::from_violation(self.engine, violation);
+impl Logger {
+    pub fn log_violation(violation: &RuntimeViolation) {
+        let report = Violation::from_violation(violation);
         let _ = write_log(&report);
     }
 }

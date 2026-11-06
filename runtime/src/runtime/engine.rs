@@ -19,10 +19,6 @@ impl Engine {
             frames: Frames::new(),
         }
     }
-
-    pub fn get_tag(&self, tag_id: TagId) -> Option<&Tag> {
-        self.tags.get(&tag_id)
-    }
 }
 
 impl Engine {
@@ -118,7 +114,7 @@ impl Engine {
 
         if let Some((by_metadata, by_site)) = tag.invby.clone() {
             frame.violations.push(
-                Violation::new(tag_id, action, site.clone(), by_metadata, by_site)
+                Violation::new(tag.metadata.clone(), action, site.clone(), by_metadata, by_site)
             );
             return false;
         }

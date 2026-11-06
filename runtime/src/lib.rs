@@ -60,19 +60,19 @@ pub fn call_ret(dst: (u32, &'static str)) {
     let named = NamedLocal { name, local };
 
     let mut engine = ENGINE.lock().unwrap();
-    log_violations(engine.call_ret(named, site), &mut *engine);
+    log_violations(engine.call_ret(named, site));
 }
 
 #[rustc_diagnostic_item = "axm_call_end"]
 pub fn call_end() {
     let mut engine = ENGINE.lock().unwrap();
-    log_violations(engine.call_end(), &mut *engine);
+    log_violations(engine.call_end());
 }
 
 
-fn log_violations(violations: Vec<Violation>, engine: &mut Engine) {
+fn log_violations(violations: Vec<Violation>) {
     if !violations.is_empty() {
-        let logger = Logger::new(engine);
+        let logger = Logger::new();
         for violation in &violations {
             logger.log_violation(violation);
         }
