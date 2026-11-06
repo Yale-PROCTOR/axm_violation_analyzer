@@ -52,9 +52,10 @@ impl Engine {
         if set_root { 
             tag.root = tag_id;
         }
-        tag.refs = 0;
+        tag.holds = 0;
+        tag.children = 0;
         if let Some(parent) = tag.parent {
-            self.retain(parent);
+            self.tags.get_mut(&parent).expect("parent tag is alive").children += 1;
         }
         if tag.is_valid() {
             self.valid_by_root.entry(tag.root).or_default().insert(tag_id);
@@ -63,19 +64,31 @@ impl Engine {
         tag_id
     }
 
+    /// A frame entry now holds `tag_id`.
     fn retain(&mut self, tag_id: TagId) {
-        self.tags.get_mut(&tag_id).expect("retained tag is alive").refs += 1;
+        self.tags.get_mut(&tag_id).expect("retained tag is alive").holds += 1;
     }
 
-    /// Drops one hold on `tag_id`. A tag nothing holds is unreachable: only
-    /// frame entries lead to tags, and a lineage only to live tags' ancestors.
-    /// So it is freed, and its hold on its parent released in turn.
+    /// A frame entry no longer holds `tag_id`.
     fn release(&mut self, tag_id: TagId) {
+        self.tags.get_mut(&tag_id).expect("released tag is alive").holds -= 1;
+        self.free_unheld(tag_id);
+    }
+
+    /// A child no longer has `tag_id` as its parent.
+    fn unlink(&mut self, tag_id: TagId) {
+        self.tags.get_mut(&tag_id).expect("unlinked tag is alive").children -= 1;
+        self.free_unheld(tag_id);
+    }
+
+    /// Frees `tag_id` if neither a frame entry nor a child holds it, then its
+    /// parent in turn. Such a tag is unreachable: only frame entries lead to
+    /// tags, and a lineage only to the ancestors of live tags.
+    fn free_unheld(&mut self, tag_id: TagId) {
         let mut next = Some(tag_id);
         while let Some(id) = next {
-            let tag = self.tags.get_mut(&id).expect("released tag is alive");
-            tag.refs -= 1;
-            if tag.refs > 0 {
+            let tag = &self.tags[&id];
+            if tag.holds > 0 || tag.children > 0 {
                 return;
             }
             let tag = self.tags.remove(&id).unwrap();
@@ -86,6 +99,34 @@ impl Engine {
                 }
             }
             next = tag.parent;
+            if let Some(parent) = next {
+                self.tags.get_mut(&parent).expect("parent tag is alive").children -= 1;
+            }
+        }
+    }
+
+    /// The parent of `tag_id`, skipping ancestors that no frame entry holds.
+    ///
+    /// Such an ancestor can never be accessed again; it only links its
+    /// children to its own parent. Leaving it out of a lineage changes
+    /// nothing a write can observe, so `tag_id` is re-pointed past it, and it
+    /// is freed once no other child needs it. Each link is skipped once, so
+    /// a pointer re-derived from itself (`p = p.add(1)`, `p = (*p).next`)
+    /// keeps a chain of live tags only, instead of one link per step. Roots
+    /// are kept: they identify the object.
+    fn live_parent(&mut self, tag_id: TagId) -> Option<TagId> {
+        loop {
+            let parent_id = self.tags[&tag_id].parent?;
+            let parent = &self.tags[&parent_id];
+            let Some(grandparent) = parent.parent else {
+                return Some(parent_id);
+            };
+            if parent.holds > 0 {
+                return Some(parent_id);
+            }
+            self.tags.get_mut(&tag_id).unwrap().parent = Some(grandparent);
+            self.tags.get_mut(&grandparent).expect("grandparent tag is alive").children += 1;
+            self.unlink(parent_id);
         }
     }
 
@@ -115,7 +156,8 @@ impl Engine {
             parent: None,
             invby: None,
             metadata,
-            refs: 0,
+            holds: 0,
+            children: 0,
         }, true);
 
         self.retain(tag_id);
@@ -129,6 +171,10 @@ impl Engine {
     }
 
     fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Arc<Site>) {
+        // Skip the source's dead links now, so that chains stay short even
+        // when nothing is written through them (`lineage` skips them too).
+        self.live_parent(src_id);
+
         let src = &self.tags[&src_id];
         let root = src.root;
         let invby = src.invby.clone();
@@ -140,7 +186,8 @@ impl Engine {
             parent: Some(src_id),
             invby,
             metadata,
-            refs: 0,
+            holds: 0,
+            children: 0,
         }, false);
 
         self.retain(derived_tag);
@@ -150,9 +197,16 @@ impl Engine {
         self.release_replaced(replaced);
     }
 
-    /// `tag_id` and all its ancestors.
-    fn lineage(&self, tag_id: TagId) -> HashSet<TagId> {
-        std::iter::successors(Some(tag_id), |id| self.tags[id].parent).collect()
+    /// `tag_id` and all its ancestors that a frame entry still holds, and
+    /// the root (the others are unreachable: see `live_parent`).
+    fn lineage(&mut self, tag_id: TagId) -> HashSet<TagId> {
+        let mut lineage = HashSet::from([tag_id]);
+        let mut current = tag_id;
+        while let Some(parent) = self.live_parent(current) {
+            lineage.insert(parent);
+            current = parent;
+        }
+        lineage
     }
 
     fn access(&mut self, tag_id: TagId, site: &Arc<Site>, action: ActionKind) -> bool {
@@ -299,7 +353,8 @@ impl Engine {
                 parent: None,
                 invby: None,
                 metadata,
-                refs: 0,
+                holds: 0,
+                children: 0,
             },
             true,
         );
