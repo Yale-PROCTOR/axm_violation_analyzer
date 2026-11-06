@@ -18,7 +18,7 @@ pub struct NamedLocal {
 }
 
 impl NamedLocal {
-    pub(super) fn metadata(&self, site: Arc<Site>) -> Metadata {
+    pub(super) fn metadata(&self, site: Site) -> Metadata {
         Metadata {
             name: self.name,
             site,
@@ -29,7 +29,7 @@ impl NamedLocal {
 #[derive(Clone)]
 pub struct Metadata {
     pub name: &'static str,
-    pub site: Arc<Site>,
+    pub site: Site,
 }
 
 /// Capture a backtrace at every hook, as upstream did, instead of only for
@@ -38,11 +38,15 @@ pub struct Metadata {
 static FULL_BACKTRACES: LazyLock<bool> =
     LazyLock::new(|| std::env::var_os("AXM_FULL_BACKTRACES").is_some_and(|v| v != "0"));
 
+/// Where a hook ran. A plain value, cloned into every tag and report that
+/// needs it: without a backtrace it is a copy of the location, so a hook
+/// allocates nothing for it.
+#[derive(Clone)]
 pub struct Site {
     pub location: &'static Location<'static>,
     /// Captured where the site is reported (`with_backtrace`), or at every
-    /// hook under `AXM_FULL_BACKTRACES`.
-    pub bt: Option<Backtrace>,
+    /// hook under `AXM_FULL_BACKTRACES`; shared by the clones.
+    pub bt: Option<Arc<Backtrace>>,
 }
 
 impl Site {
@@ -51,17 +55,17 @@ impl Site {
     pub(crate) fn get_site() -> Self {
         Self {
             location: Location::caller(),
-            bt: FULL_BACKTRACES.then(Backtrace::force_capture),
+            bt: FULL_BACKTRACES.then(|| Arc::new(Backtrace::force_capture())),
         }
     }
 
     /// `site` with a backtrace, capturing it now if it has none. Only valid
     /// while the hook that produced `site` is running, so that the stack is
     /// still the site's own.
-    pub(crate) fn with_backtrace(site: &Arc<Site>) -> Arc<Site> {
+    pub(crate) fn with_backtrace(site: &Site) -> Site {
         if site.bt.is_some() {
             return site.clone();
         }
-        Arc::new(Self { location: site.location, bt: Some(Backtrace::force_capture()) })
+        Self { location: site.location, bt: Some(Arc::new(Backtrace::force_capture())) }
     }
 }

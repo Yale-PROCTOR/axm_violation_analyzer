@@ -5,7 +5,6 @@ use super::frames::{CalleeKind, Frames, Frame};
 use super::hash::{FastMap, FastSet};
 use std::collections::HashSet;
 use std::panic::Location;
-use std::sync::Arc;
 
 pub struct Engine {
     next_tag_id: TagId,
@@ -145,7 +144,7 @@ impl Engine {
         }
     }
 
-    fn root(&mut self, loc: NamedLocal, site: &Arc<Site>, lhs: bool) -> TagId {
+    fn root(&mut self, loc: NamedLocal, site: &Site, lhs: bool) -> TagId {
         if let Some(&id) = self.root_frame(lhs).roots.get(&loc.local) {
             return id;
         }
@@ -171,7 +170,7 @@ impl Engine {
         tag_id
     }
 
-    fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Arc<Site>) {
+    fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Site) {
         // Skip the source's dead links now, so that chains stay short even
         // when nothing is written through them (`lineage` skips them too).
         self.live_parent(src_id);
@@ -211,7 +210,7 @@ impl Engine {
         lineage
     }
 
-    fn access(&mut self, tag_id: TagId, site: &Arc<Site>, action: ActionKind) -> bool {
+    fn access(&mut self, tag_id: TagId, site: &Site, action: ActionKind) -> bool {
         let tag = &self.tags[&tag_id];
 
         if let Some((by_metadata, by_site)) = tag.invby.clone() {
@@ -223,11 +222,11 @@ impl Engine {
         true
     }
 
-    fn read_tag(&mut self, tag_id: TagId, site: &Arc<Site>) {
+    fn read_tag(&mut self, tag_id: TagId, site: &Site) {
         self.access(tag_id, site, ActionKind::Read);
     }
 
-    fn write_tag(&mut self, tag_id: TagId, site: &Arc<Site>) {
+    fn write_tag(&mut self, tag_id: TagId, site: &Site) {
         if !self.access(tag_id, site, ActionKind::Write) {
             return;
         }
@@ -305,7 +304,7 @@ impl Engine {
         }
     }
 
-    pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) {
+    pub fn call_ret(&mut self, dst: NamedLocal, site: Site) {
         let callee = self.frames.pop();
         let ret_local = Local::new(0);
 
@@ -344,7 +343,7 @@ impl Engine {
 impl Engine {
     /// Tag of pointer `var`, creating a fresh root (and reporting the lost
     /// lineage) if its value is untracked in the current frame.
-    fn get_or_create_ptr_tag(&mut self, var: &NamedLocal, site: &Arc<Site>) -> TagId {
+    fn get_or_create_ptr_tag(&mut self, var: &NamedLocal, site: &Site) -> TagId {
         let frame = self.frames.current();
         if let Some(&id) = frame.shadow.get(&var.local) {
             return id;
@@ -375,7 +374,7 @@ impl Engine {
         tag_id
     }
 
-    fn report_lost_lineage(&mut self, name: &'static str, origin: Origin, first_use: &Arc<Site>) {
+    fn report_lost_lineage(&mut self, name: &'static str, origin: Origin, first_use: &Site) {
         if origin.reason == Reason::ExternParam {
             return;
         }
@@ -386,39 +385,39 @@ impl Engine {
 
     /// `loc` is assigned a value that is not derived from a tracked pointer:
     /// any tag it held is stale.
-    fn assign_untracked(&mut self, loc: NamedLocal, site: Arc<Site>, reason: Reason) {
+    fn assign_untracked(&mut self, loc: NamedLocal, site: Site, reason: Reason) {
         let root_id = self.root(loc, &site, true);
         self.write_tag(root_id, &site);
         let replaced = self.frames.top().untrack(loc.local, Origin { reason, location: site.location });
         self.release_replaced(replaced);
     }
 
-    pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
+    pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Site) {
         let root_id = self.root(loc, &site, false);
         self.derive(root_id, dst, site);
     }
 
-    pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
+    pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Site) {
         let src_tag = self.get_or_create_ptr_tag(&src, &site);
         self.derive(src_tag, dst, site);
     }
 
-    pub fn read(&mut self, var: NamedLocal, site: Arc<Site>) {
+    pub fn read(&mut self, var: NamedLocal, site: Site) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
         self.read_tag(tag_id, &site);
     }
 
-    pub fn write(&mut self, var: NamedLocal, site: Arc<Site>) {
+    pub fn write(&mut self, var: NamedLocal, site: Site) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
         self.write_tag(tag_id, &site);
     }
 
-    pub fn direct_write(&mut self, loc: NamedLocal, site: Arc<Site>) {
+    pub fn direct_write(&mut self, loc: NamedLocal, site: Site) {
         self.assign_untracked(loc, site, Reason::Assign);
     }
 
     /// `x = *p`: the value read from memory has no tag.
-    pub fn load(&mut self, dst: NamedLocal, site: Arc<Site>) {
+    pub fn load(&mut self, dst: NamedLocal, site: Site) {
         self.assign_untracked(dst, site, Reason::Load);
     }
 }

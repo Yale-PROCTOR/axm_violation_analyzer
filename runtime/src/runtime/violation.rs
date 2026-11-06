@@ -1,19 +1,18 @@
 use super::local::{Site, Metadata};
 use std::panic::Location;
-use std::sync::Arc;
 
 pub struct Violation {
     /// Snapshot of the accessed tag, so reporting does not depend on the
     /// tag still being alive in the engine.
     pub tag: Metadata,
     pub access: ActionKind,
-    pub site: Arc<Site>,
+    pub site: Site,
     pub by_metadata: Metadata,
-    pub by_site: Arc<Site>,
+    pub by_site: Site,
 }
 
 impl Violation {
-    pub(super) fn new(tag: Metadata, access: ActionKind, site: Arc<Site>, by_metadata: Metadata, by_site: Arc<Site>) -> Self {
+    pub(super) fn new(tag: Metadata, access: ActionKind, site: Site, by_metadata: Metadata, by_site: Site) -> Self {
         Self {
             tag, access, site, by_metadata, by_site
         }
@@ -61,7 +60,7 @@ pub struct LostLineage {
     pub name: &'static str,
     pub origin: Origin,
     /// First use of the pointer, where the fresh root was created.
-    pub first_use: Arc<Site>,
+    pub first_use: Site,
 }
 
 pub enum ActionKind {

@@ -19,9 +19,9 @@ impl Violation {
         Self {
             tag: Tag::from_metadata(&violation.tag),
             access: ActionKind::from(&violation.access),
-            site: Site::from(&*violation.site),
+            site: Site::from(&violation.site),
             by_tag: Tag::from_metadata(&violation.by_metadata),
-            by_site: Site::from(&*violation.by_site),
+            by_site: Site::from(&violation.by_site),
         }
     }
 }
@@ -73,7 +73,7 @@ impl From<&RuntimeMetadata> for Metadata {
     fn from(metadata: &RuntimeMetadata) -> Self {
         Self {
             name: metadata.name.to_string(),
-            site: Site::from(&*metadata.site),
+            site: Site::from(&metadata.site),
         }
     }
 }
@@ -140,7 +140,7 @@ impl LostLineage {
                 line: location.line(),
                 column: location.column(),
             },
-            first_use: Site::from(&*lost.first_use),
+            first_use: Site::from(&lost.first_use),
         }
     }
 }

@@ -1,5 +1,4 @@
 use super::local::{Metadata, Site};
-use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TagId(u64);
@@ -15,7 +14,7 @@ impl TagId {
 pub struct Tag {
     pub(super) root: TagId,
     pub(super) parent: Option<TagId>,
-    pub(super) invby: Option<(Metadata, Arc<Site>)>,
+    pub(super) invby: Option<(Metadata, Site)>,
     pub metadata: Metadata,
     /// Frame entries (`shadow`, `roots`) holding this tag. At zero, nothing
     /// can access the tag any more: it only links its children to its parent.
@@ -29,7 +28,7 @@ impl Tag {
         self.invby.is_none()
     }
 
-    pub(super) fn invalidate(&mut self, by_metadata: Metadata, site: Arc<Site>) {
+    pub(super) fn invalidate(&mut self, by_metadata: Metadata, site: Site) {
         self.invby = Some((by_metadata, site));
     }
 }

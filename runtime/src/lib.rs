@@ -3,7 +3,7 @@
 #![feature(rustc_attrs)]
 
 use std::panic::Location;
-use std::sync::{Mutex, LazyLock, Arc};
+use std::sync::{Mutex, LazyLock};
 
 mod runtime;
 use runtime::engine::Engine;
@@ -47,7 +47,7 @@ macro_rules! define_hook {
                 };
             )+
 
-            $crate::with_engine(|engine| engine.$name($( $var, )+ ::std::sync::Arc::new(site)));
+            $crate::with_engine(|engine| engine.$name($( $var, )+ site));
         }
     };
 }
@@ -71,7 +71,7 @@ pub fn call_ret(dst: (u32, &'static str)) {
     let name = dst.1;
     let local = Local::new(dst.0);
 
-    let site = Arc::new(Site::get_site());
+    let site = Site::get_site();
     
     let named = NamedLocal { name, local };
 
