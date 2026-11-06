@@ -17,6 +17,9 @@ pub struct Tag {
     pub(super) parent: Option<TagId>,
     pub(super) invby: Option<(Metadata, Arc<Site>)>,
     pub metadata: Metadata,
+    /// Holders of this tag: frame entries (`shadow`, `roots`) and child tags.
+    /// At zero the tag can never be reached again and is freed.
+    pub(super) refs: u32,
 }
 
 impl Tag {

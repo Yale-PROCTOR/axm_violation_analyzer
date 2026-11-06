@@ -1,7 +1,7 @@
 use super::tag::TagId;
 use super::local::Local;
 use super::violation::{Origin, Reason};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 /// What a call site calls (the `callee` argument of `call_begin`). Must
 /// match the encoding in the instrumenter's rewriter.
@@ -39,7 +39,6 @@ pub(super) struct Frame {
     pub args_left: usize,
     pub shadow: HashMap<Local, TagId>,
     pub roots: HashMap<Local, TagId>,
-    pub owned: HashSet<TagId>,
     /// Why each local without a `shadow` tag has none. A local is in at most
     /// one of `shadow` and `origins`.
     pub origins: HashMap<Local, Origin>,
@@ -59,7 +58,6 @@ impl Frame {
             args_left,
             shadow: HashMap::new(),
             roots: HashMap::new(),
-            owned: HashSet::new(),
             origins: HashMap::new(),
             callee,
             pending,
@@ -71,14 +69,23 @@ impl Frame {
         self.args_left = self.args_left.saturating_sub(1);
     }
 
-    pub(super) fn track(&mut self, local: Local, tag: TagId) {
+    /// Returns the tag `local` held before, which the caller must release.
+    #[must_use]
+    pub(super) fn track(&mut self, local: Local, tag: TagId) -> Option<TagId> {
         self.origins.remove(&local);
-        self.shadow.insert(local, tag);
+        self.shadow.insert(local, tag)
     }
 
-    pub(super) fn untrack(&mut self, local: Local, origin: Origin) {
-        self.shadow.remove(&local);
+    /// Returns the tag `local` held before, which the caller must release.
+    #[must_use]
+    pub(super) fn untrack(&mut self, local: Local, origin: Origin) -> Option<TagId> {
         self.origins.insert(local, origin);
+        self.shadow.remove(&local)
+    }
+
+    /// Every tag the frame holds, each once per entry.
+    pub(super) fn held(self) -> impl Iterator<Item = TagId> {
+        self.shadow.into_values().chain(self.roots.into_values())
     }
 }
 

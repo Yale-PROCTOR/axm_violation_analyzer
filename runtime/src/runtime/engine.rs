@@ -45,17 +45,54 @@ impl Engine {
 }
 
 impl Engine {
+    /// Registers `tag` with no holder: the caller must `retain` it.
     fn register_tag(&mut self, mut tag: Tag, set_root: bool) -> TagId {
         let tag_id = self.next_tag_id.next();
         
         if set_root { 
             tag.root = tag_id;
         }
+        tag.refs = 0;
+        if let Some(parent) = tag.parent {
+            self.retain(parent);
+        }
         if tag.is_valid() {
             self.valid_by_root.entry(tag.root).or_default().insert(tag_id);
         }
         self.tags.insert(tag_id, tag);
         tag_id
+    }
+
+    fn retain(&mut self, tag_id: TagId) {
+        self.tags.get_mut(&tag_id).expect("retained tag is alive").refs += 1;
+    }
+
+    /// Drops one hold on `tag_id`. A tag nothing holds is unreachable: only
+    /// frame entries lead to tags, and a lineage only to live tags' ancestors.
+    /// So it is freed, and its hold on its parent released in turn.
+    fn release(&mut self, tag_id: TagId) {
+        let mut next = Some(tag_id);
+        while let Some(id) = next {
+            let tag = self.tags.get_mut(&id).expect("released tag is alive");
+            tag.refs -= 1;
+            if tag.refs > 0 {
+                return;
+            }
+            let tag = self.tags.remove(&id).unwrap();
+            if let Some(valid) = self.valid_by_root.get_mut(&tag.root) {
+                valid.remove(&id);
+                if valid.is_empty() {
+                    self.valid_by_root.remove(&tag.root);
+                }
+            }
+            next = tag.parent;
+        }
+    }
+
+    fn release_replaced(&mut self, replaced: Option<TagId>) {
+        if let Some(id) = replaced {
+            self.release(id);
+        }
     }
 
     fn root_frame(&mut self, lhs: bool) -> &mut Frame {
@@ -78,8 +115,10 @@ impl Engine {
             parent: None,
             invby: None,
             metadata,
+            refs: 0,
         }, true);
 
+        self.retain(tag_id);
         self.root_frame(lhs).roots.insert(loc.local, tag_id);
 
         if lhs {
@@ -101,25 +140,14 @@ impl Engine {
             parent: Some(src_id),
             invby,
             metadata,
+            refs: 0,
         }, false);
 
+        self.retain(derived_tag);
         let frame = self.frames.top();
-        frame.track(dst.local, derived_tag);
+        let replaced = frame.track(dst.local, derived_tag);
         frame.bind();
-    }
-
-    fn adopt(&mut self, callee: &mut Frame, ret: TagId) {
-        let caller = self.frames.top();
-
-        let mut cur = Some(ret);
-
-        while let Some(id) = cur {
-            if !callee.owned.remove(&id) {
-                break;
-            }
-            caller.owned.insert(id);
-            cur = self.tags.get(&id).and_then(|t| t.parent);
-        }
+        self.release_replaced(replaced);
     }
 
     /// `tag_id` and all its ancestors.
@@ -197,7 +225,8 @@ impl Engine {
         for index in 1..=arg_count {
             let param = Local::new(index as u32);
             if !frame.shadow.contains_key(&param) && !frame.origins.contains_key(&param) {
-                frame.untrack(param, Origin { reason, location });
+                let replaced = frame.untrack(param, Origin { reason, location });
+                debug_assert!(replaced.is_none());
             }
         }
     }
@@ -213,16 +242,14 @@ impl Engine {
     }
 
     pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) {
-        let mut callee = self.frames.pop();
+        let callee = self.frames.pop();
         let ret_local = Local::new(0);
 
         let ret = callee.shadow.get(&ret_local).copied();
 
         match ret {
-            Some(ret) => {
-                self.adopt(&mut callee, ret);
-                self.derive(ret, dst, site);
-            }
+            // The derived tag holds `ret`, which so outlives the callee's frame.
+            Some(ret) => self.derive(ret, dst, site),
             _ => {
                 // An instrumented callee records why its return value is
                 // untracked; otherwise the callee kind tells.
@@ -230,7 +257,8 @@ impl Engine {
                     reason: callee.callee.untracked_return(),
                     location: site.location,
                 });
-                self.frames.top().untrack(dst.local, origin);
+                let replaced = self.frames.top().untrack(dst.local, origin);
+                self.release_replaced(replaced);
             }
         }
 
@@ -243,12 +271,8 @@ impl Engine {
     }
 
     fn free_frame(&mut self, frame: Frame) {
-        for id in frame.owned {
-            if let Some(tag) = self.tags.remove(&id) {
-                if let Some(valid) = self.valid_by_root.get_mut(&tag.root) {
-                    valid.remove(&id);
-                }
-            }
+        for id in frame.held() {
+            self.release(id);
         }
     }
 }
@@ -275,11 +299,14 @@ impl Engine {
                 parent: None,
                 invby: None,
                 metadata,
+                refs: 0,
             },
             true,
         );
 
-        self.frames.current().track(var.local, tag_id);
+        self.retain(tag_id);
+        let replaced = self.frames.current().track(var.local, tag_id);
+        debug_assert!(replaced.is_none());
         tag_id
     }
 
@@ -297,7 +324,8 @@ impl Engine {
     fn assign_untracked(&mut self, loc: NamedLocal, site: Arc<Site>, reason: Reason) {
         let root_id = self.root(loc, &site, true);
         self.write_tag(root_id, &site);
-        self.frames.top().untrack(loc.local, Origin { reason, location: site.location });
+        let replaced = self.frames.top().untrack(loc.local, Origin { reason, location: site.location });
+        self.release_replaced(replaced);
     }
 
     pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
