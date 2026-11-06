@@ -4,7 +4,7 @@ use rustc_middle::mir::interpret::Allocation;
 use rustc_middle::mir::{
     AggregateKind, BasicBlock, BasicBlockData, Body, CallSource, Const, ConstOperand, ConstValue,
     LocalDecl, Operand, Place, Rvalue, SourceInfo, Statement, StatementKind, 
-    Terminator, TerminatorKind, UnwindAction,
+    Terminator, TerminatorKind, UnwindAction, UnwindTerminateReason,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::{Span, DUMMY_SP};
@@ -35,6 +35,13 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
             return;
         };
 
+        // Hooks share the cleanup-ness of the block they instrument: a hook in front of
+        // a cleanup block is where unwinding enters, so it must be a cleanup block too
+        // (off MSVC, codegen emits a landing pad only for edges into blocks marked
+        // cleanup; an unwind edge into an unmarked one is invalid IR, on which LLVM's
+        // instruction selection spins forever).
+        let is_cleanup = self.body.basic_blocks[bb_idx].is_cleanup;
+
         let call_target = match &self.body.basic_blocks[bb_idx].terminator().kind {
             TerminatorKind::Call { target, .. } => Some(*target),
             _ => None,
@@ -42,7 +49,7 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
 
         match call_target {
             Some(old_target) => {
-                let terminator_bb = self.generate_hook(&last, old_target);
+                let terminator_bb = self.generate_hook(&last, old_target, is_cleanup);
                 let new_bb_idx = self.body.basic_blocks_mut().push(terminator_bb);
 
                 if let TerminatorKind::Call { target, .. } =
@@ -52,27 +59,32 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
                 }
             },
             None => {
-                self.inject_site(bb_idx, &last);
+                self.inject_site(bb_idx, &last, is_cleanup);
             }
         }
 
         for site in bb_sites.iter().rev() {
-            self.inject_site(bb_idx, site);
+            self.inject_site(bb_idx, site, is_cleanup);
         }
 
     }
 
-    fn inject_site(&mut self, bb_idx: BasicBlock, site: &HookSite) {
+    fn inject_site(&mut self, bb_idx: BasicBlock, site: &HookSite, is_cleanup: bool) {
         let bb_data = std::mem::replace(
             &mut self.body.basic_blocks_mut()[bb_idx], 
             BasicBlockData::new(None, false)
         );
         let new_bb_idx = self.body.basic_blocks_mut().push(bb_data);
-        let hook_bb = self.generate_hook(site, Some(new_bb_idx));
+        let hook_bb = self.generate_hook(site, Some(new_bb_idx), is_cleanup);
         self.body.basic_blocks_mut()[bb_idx] = hook_bb;
     }
 
-    fn generate_hook(&mut self, site: &HookSite, target: Option<BasicBlock>) -> BasicBlockData<'tcx> {
+    fn generate_hook(
+        &mut self,
+        site: &HookSite,
+        target: Option<BasicBlock>,
+        is_cleanup: bool,
+    ) -> BasicBlockData<'tcx> {
         let span = site.span();
         let mut statements = Vec::new();
 
@@ -112,12 +124,18 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
                         args: args.into(),
                         destination,
                         target,
-                        unwind: UnwindAction::Continue,
+                        // A call in cleanup code may not unwind again: a hook that
+                        // panics while unwinding aborts, as any such call does.
+                        unwind: if is_cleanup {
+                            UnwindAction::Terminate(UnwindTerminateReason::InCleanup)
+                        } else {
+                            UnwindAction::Continue
+                        },
                         call_source: CallSource::Misc,
                         fn_span: span,
                     },
                 }),
-            is_cleanup: false,
+            is_cleanup,
         }
     }
 
