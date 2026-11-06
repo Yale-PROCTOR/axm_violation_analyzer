@@ -9,6 +9,7 @@ pub struct Engine {
     next_tag_id: TagId,
     tags: HashMap<TagId, Tag>,
     frames: Frames,
+    violations: Vec<Violation>,
 }
 
 impl Engine {
@@ -17,7 +18,12 @@ impl Engine {
             next_tag_id: TagId::default(),
             tags: HashMap::new(),
             frames: Frames::new(),
+            violations: Vec::new(),
         }
+    }
+
+    pub fn take_violations(&mut self) -> Vec<Violation> {
+        std::mem::take(&mut self.violations)
     }
 }
 
@@ -108,12 +114,10 @@ impl Engine {
     }
 
     fn access(&mut self, tag_id: TagId, site: &Arc<Site>, action: ActionKind) -> bool {
-        let frame = self.frames.top();
-
         let tag = &self.tags[&tag_id];
 
         if let Some((by_metadata, by_site)) = tag.invby.clone() {
-            frame.violations.push(
+            self.violations.push(
                 Violation::new(tag.metadata.clone(), action, site.clone(), by_metadata, by_site)
             );
             return false;
@@ -160,7 +164,7 @@ impl Engine {
         self.frames.push(nargs);
     }
 
-    pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) -> Vec<Violation> {
+    pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) {
         let mut callee = self.frames.pop();
         let ret_local = Local::new(0);
 
@@ -176,19 +180,18 @@ impl Engine {
             }
         }
 
-        self.free_frame(callee)
+        self.free_frame(callee);
     }
 
-    pub fn call_end(&mut self) -> Vec<Violation> {
+    pub fn call_end(&mut self) {
         let frame = self.frames.pop();
-        self.free_frame(frame)
+        self.free_frame(frame);
     }
 
-    fn free_frame(&mut self, frame: Frame) -> Vec<Violation> {
+    fn free_frame(&mut self, frame: Frame) {
         for id in frame.owned {
             self.tags.remove(&id);
         }
-        frame.violations
     }
 }
 

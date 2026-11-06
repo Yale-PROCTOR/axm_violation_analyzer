@@ -32,7 +32,7 @@ macro_rules! define_hook {
                 };
             )+
 
-            $crate::ENGINE.lock().unwrap().$name($( $var, )+ ::std::sync::Arc::new(site));
+            $crate::with_engine(|engine| engine.$name($( $var, )+ ::std::sync::Arc::new(site)));
         }
     };
 }
@@ -46,7 +46,7 @@ define_hook!(direct_write; loc);
 
 #[rustc_diagnostic_item = "axm_call_begin"]
 pub fn call_begin(nargs: usize) {
-    ENGINE.lock().unwrap().call_begin(nargs);
+    with_engine(|engine| engine.call_begin(nargs));
 }
 
 #[track_caller]
@@ -59,22 +59,24 @@ pub fn call_ret(dst: (u32, &'static str)) {
     
     let named = NamedLocal { name, local };
 
-    let mut engine = ENGINE.lock().unwrap();
-    log_violations(engine.call_ret(named, site));
+    with_engine(|engine| engine.call_ret(named, site));
 }
 
 #[rustc_diagnostic_item = "axm_call_end"]
 pub fn call_end() {
-    let mut engine = ENGINE.lock().unwrap();
-    log_violations(engine.call_end());
+    with_engine(|engine| engine.call_end());
 }
 
 
-fn log_violations(violations: Vec<Violation>) {
-    if !violations.is_empty() {
-        let logger = Logger::new();
-        for violation in &violations {
-            logger.log_violation(violation);
-        }
+fn with_engine(f: impl FnOnce(&mut Engine)) {
+    let mut engine = ENGINE.lock().unwrap();
+    f(&mut engine);
+    log_violations(&engine.take_violations());
+    
+}
+
+fn log_violations(violations: &Vec<Violation>) {
+    for violation in violations {
+        Logger::log_violation(violation);
     }
 }

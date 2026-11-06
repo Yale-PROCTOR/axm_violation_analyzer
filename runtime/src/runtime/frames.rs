@@ -8,7 +8,6 @@ pub(super) struct Frame {
     pub shadow: HashMap<Local, TagId>,
     pub roots: HashMap<Local, TagId>,
     pub owned: HashSet<TagId>,
-    pub violations: Vec<Violation>,
 }
 
 impl Frame {
@@ -18,7 +17,6 @@ impl Frame {
             shadow: HashMap::new(),
             roots: HashMap::new(),
             owned: HashSet::new(),
-            violations: Vec::new(),
         }
     }
 
