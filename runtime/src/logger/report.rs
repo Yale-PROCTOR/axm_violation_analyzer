@@ -56,7 +56,9 @@ impl From<&RuntimeSite> for Site {
             file: site.location.file().to_string(),
             line: site.location.line(),
             column: site.location.column(),
-            backtrace: format!("{}", &site.bt),
+            // Empty for a site only located: only reported uses get a
+            // backtrace, unless `AXM_FULL_BACKTRACES` is set.
+            backtrace: site.bt.as_ref().map(|bt| bt.to_string()).unwrap_or_default(),
         }
     }
 }

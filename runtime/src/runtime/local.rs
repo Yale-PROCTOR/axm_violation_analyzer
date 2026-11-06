@@ -1,6 +1,6 @@
 use std::backtrace::Backtrace;
 use std::panic::Location;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 pub struct Local(u32);
@@ -32,9 +32,17 @@ pub struct Metadata {
     pub site: Arc<Site>,
 }
 
+/// Capture a backtrace at every hook, as upstream did, instead of only for
+/// what is reported (`AXM_FULL_BACKTRACES=1`). Costly: a capture per hook,
+/// kept by every tag created or invalidated there.
+static FULL_BACKTRACES: LazyLock<bool> =
+    LazyLock::new(|| std::env::var_os("AXM_FULL_BACKTRACES").is_some_and(|v| v != "0"));
+
 pub struct Site {
     pub location: &'static Location<'static>,
-    pub bt: Backtrace,
+    /// Captured where the site is reported (`with_backtrace`), or at every
+    /// hook under `AXM_FULL_BACKTRACES`.
+    pub bt: Option<Backtrace>,
 }
 
 impl Site {
@@ -43,7 +51,17 @@ impl Site {
     pub(crate) fn get_site() -> Self {
         Self {
             location: Location::caller(),
-            bt: Backtrace::force_capture(),
+            bt: FULL_BACKTRACES.then(Backtrace::force_capture),
         }
+    }
+
+    /// `site` with a backtrace, capturing it now if it has none. Only valid
+    /// while the hook that produced `site` is running, so that the stack is
+    /// still the site's own.
+    pub(crate) fn with_backtrace(site: &Arc<Site>) -> Arc<Site> {
+        if site.bt.is_some() {
+            return site.clone();
+        }
+        Arc::new(Self { location: site.location, bt: Some(Backtrace::force_capture()) })
     }
 }

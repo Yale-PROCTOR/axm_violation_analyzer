@@ -132,7 +132,7 @@ impl Engine {
 
         if let Some((by_metadata, by_site)) = tag.invby.clone() {
             self.violations.push(
-                Violation::new(tag.metadata.clone(), action, site.clone(), by_metadata, by_site)
+                Violation::new(tag.metadata.clone(), action, Site::with_backtrace(site), by_metadata, by_site)
             );
             return false;
         }
@@ -288,7 +288,7 @@ impl Engine {
             return;
         }
         if self.reported.insert((origin.reason, origin.location)) {
-            self.lost_lineage.push(LostLineage { name, origin, first_use: first_use.clone() });
+            self.lost_lineage.push(LostLineage { name, origin, first_use: Site::with_backtrace(first_use) });
         }
     }
 
