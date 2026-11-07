@@ -5,8 +5,9 @@ use rustc_abi::ExternAbi;
 use rustc_hir::def::DefKind;
 use rustc_middle::mir::{
     BasicBlockData, Body, Operand, Rvalue, Statement, StatementKind, ProjectionElem, Place,
-    Terminator, TerminatorKind, Local, START_BLOCK,
+    Terminator, TerminatorKind, Local, RETURN_PLACE, START_BLOCK,
 };
+use rustc_index::bit_set::DenseBitSet;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
 use rustc_span::{Span, Symbol};
@@ -92,8 +93,44 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 sites.push(self.hooksite_id(self.fn_exit, vec![], None, terminator.source_info.span));
             }
         }
-        
+
+        self.drop_unobservable_assignments(&mut sites);
         sites
+    }
+
+    /// Drops the `direct_write` and `load` hooks of assignments to a local
+    /// that no other hook of the body refers to: one never borrowed, never
+    /// used as or converted to a pointer, never a call's destination. Such a
+    /// local never gets a root or a tag, so the write through its root that
+    /// these hooks perform invalidates nothing, and the origin they record
+    /// is only read when the local is used as a pointer. Most assignments
+    /// are of such locals, and their hooks dominated the run time
+    /// (discipline_repair issue_4, 4.6).
+    ///
+    /// Kept: the hooks binding a call's arguments (they count the bound
+    /// arguments, `Frames::current`), pointer-typed locals, and the return
+    /// place, whose origin a caller's `call_ret` reads.
+    fn drop_unobservable_assignments(&self, sites: &mut HookSites) {
+        let is_assignment = |site: &HookSite| {
+            site.hook_fn() == self.direct_write || site.hook_fn() == self.load
+        };
+
+        let mut observed = DenseBitSet::new_empty(self.body.local_decls.len() + *sites.num_reserved());
+        for site in sites.iter().filter(|site| !is_assignment(site)) {
+            for local in site.body_locals() {
+                observed.insert(local);
+            }
+        }
+
+        sites.retain(|site| {
+            if !is_assignment(site) || site.binds_arg() {
+                return true;
+            }
+            let Some(local) = site.body_locals().next() else { return true };
+            local == RETURN_PLACE
+                || observed.contains(local)
+                || Self::is_ptr_like(self.body.local_decls[local].ty)
+        });
     }
 
     /// `fn_entry` must run exactly once per call, so the start block must not
@@ -311,15 +348,16 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
     }
 
     fn hooksite_consts(hook_fn: DefId, values: Vec<usize>, span: Span) -> HookSite {
-        HookSite::new(hook_fn, ArgsKind::Consts(values), span)
+        HookSite::new(hook_fn, ArgsKind::Consts(values), span, false)
     }
 
     fn hooksite_id(&self, hook_fn: DefId, args: Vec<Local>, mut func: Option<&Operand<'tcx>>, span: Span) -> HookSite {
+        let binds_arg = func.is_some();
         let args = args.into_iter().map(|arg| {
             NamedLocal::new(self.tcx, self.body, arg, &mut func)
         }).collect();
 
-        HookSite::new(hook_fn, ArgsKind::Identity(args), span)
+        HookSite::new(hook_fn, ArgsKind::Identity(args), span, binds_arg)
     }
 
     fn is_ptr_like(ty: Ty<'_>) -> bool {
