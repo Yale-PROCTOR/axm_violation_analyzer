@@ -20,7 +20,21 @@ pub struct Engine {
     lost_lineage: Vec<LostLineage>,
     /// Origins already reported as lost lineage.
     reported: HashSet<(Reason, &'static Location<'static>)>,
+    /// Causes already reported as violations.
+    reported_violations: FastSet<Cause>,
 }
+
+/// What identifies a violation: the access and its site, the accessed tag's
+/// site, and the invalidating write's site and its tag's site. A violation is
+/// reported once per cause, so a site invalidated by two different writes, or
+/// reached through two different tags, is reported for each.
+type Cause = (
+    ActionKind,
+    &'static Location<'static>,
+    &'static Location<'static>,
+    &'static Location<'static>,
+    &'static Location<'static>,
+);
 
 impl Engine {
     pub fn new() -> Self {
@@ -32,6 +46,7 @@ impl Engine {
             violations: Vec::new(),
             lost_lineage: Vec::new(),
             reported: HashSet::new(),
+            reported_violations: FastSet::default(),
         }
     }
 
@@ -213,13 +228,28 @@ impl Engine {
     fn access(&mut self, tag_id: TagId, site: &Site, action: ActionKind) -> bool {
         let tag = &self.tags[&tag_id];
 
-        if let Some((by_metadata, by_site)) = tag.invby.clone() {
-            self.violations.push(
-                Violation::new(tag.metadata.clone(), action, Site::with_backtrace(site), by_metadata, by_site)
-            );
-            return false;
+        let Some((by_metadata, by_site)) = &tag.invby else {
+            return true;
+        };
+        // Only the first violation of a cause in a process is reported, so a
+        // repeated one costs a lookup instead of a backtrace and a log record.
+        let cause = (
+            action,
+            site.location,
+            tag.metadata.site.location,
+            by_site.location,
+            by_metadata.site.location,
+        );
+        if self.reported_violations.insert(cause) {
+            self.violations.push(Violation::new(
+                tag.metadata.clone(),
+                action,
+                Site::with_backtrace(site),
+                by_metadata.clone(),
+                by_site.clone(),
+            ));
         }
-        true
+        false
     }
 
     fn read_tag(&mut self, tag_id: TagId, site: &Site) {

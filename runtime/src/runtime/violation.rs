@@ -63,6 +63,7 @@ pub struct LostLineage {
     pub first_use: Site,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ActionKind {
     Read,
     Write,
