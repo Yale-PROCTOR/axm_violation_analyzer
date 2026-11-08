@@ -63,6 +63,7 @@ type Cause = (
     &'static Location<'static>,
     &'static Location<'static>,
     &'static Location<'static>,
+    Option<&'static Location<'static>>,
 );
 
 impl Engine {
@@ -243,7 +244,7 @@ impl Engine {
         let src = &self.tags[&src_id];
         let root = src.root;
         let extent = extent.unwrap_or(src.extent);
-        let invby = src.invby.clone();
+        let invby = src.inherited_invalidation();
 
         let child = self.register_tag(Tag {
             root,
@@ -296,25 +297,31 @@ impl Engine {
     fn access(&mut self, tag_id: TagId, site: &Site, action: ActionKind) -> bool {
         let tag = &self.tags[&tag_id];
 
-        let Some((by_metadata, by_site)) = &tag.invby else {
+        let Some(invby) = &tag.invby else {
             return true;
         };
+        // The tag the write hit, unless the record already names it: the
+        // accessed tag is (a temporary derived from) the pointer of that name.
+        let from = tag.metadata.from;
+        let hit = invby.hit.as_ref().filter(|hit| from == TEMP || hit.from != from);
         // Only the first violation of a cause in a process is reported, so a
         // repeated one costs a lookup instead of a backtrace and a log record.
         let cause = (
             action,
             site.location,
             tag.metadata.site.location,
-            by_site.location,
-            by_metadata.site.location,
+            invby.site.location,
+            invby.by.site.location,
+            hit.map(|hit| hit.site.location),
         );
         if self.reported_violations.insert(cause) {
             self.violations.push(Violation::new(
                 tag.metadata.clone(),
                 action,
                 Site::with_backtrace(site),
-                by_metadata.clone(),
-                by_site.clone(),
+                invby.by.clone(),
+                invby.site.clone(),
+                hit.cloned(),
             ));
         }
         false

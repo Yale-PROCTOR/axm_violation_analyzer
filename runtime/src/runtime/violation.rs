@@ -9,12 +9,18 @@ pub struct Violation {
     pub site: Site,
     pub by_metadata: Metadata,
     pub by_site: Site,
+    /// The tag the write invalidated, when the accessed one only derives
+    /// from it (e.g. a pointer passed to the callee where it is used).
+    pub hit: Option<Metadata>,
 }
 
 impl Violation {
-    pub(super) fn new(tag: Metadata, access: ActionKind, site: Site, by_metadata: Metadata, by_site: Site) -> Self {
+    pub(super) fn new(
+        tag: Metadata, access: ActionKind, site: Site, by_metadata: Metadata, by_site: Site,
+        hit: Option<Metadata>,
+    ) -> Self {
         Self {
-            tag, access, site, by_metadata, by_site
+            tag, access, site, by_metadata, by_site, hit
         }
     }
 }

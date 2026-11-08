@@ -49,7 +49,7 @@ pub struct Tag {
     /// to other bytes: what it was borrowed from, narrowed by fields only.
     pub(super) extent: Range,
     pub(super) parent: Option<TagId>,
-    pub(super) invby: Option<(Metadata, Site)>,
+    pub(super) invby: Option<Invalidation>,
     pub metadata: Metadata,
     /// Id of the frame the tag was created in, or moved to (`remember`).
     pub(super) frame: u64,
@@ -65,7 +65,25 @@ impl Tag {
         self.invby.is_none()
     }
 
-    pub(super) fn invalidate(&mut self, by_metadata: Metadata, site: Site) {
-        self.invby = Some((by_metadata, site));
+    pub(super) fn invalidate(&mut self, by: Metadata, site: Site) {
+        self.invby = Some(Invalidation { by, site, hit: None });
     }
+
+    /// The invalidation a child of this tag is born with: this tag's, which
+    /// then names this tag as the one hit, unless an ancestor was.
+    pub(super) fn inherited_invalidation(&self) -> Option<Invalidation> {
+        let mut invby = self.invby.clone()?;
+        invby.hit.get_or_insert_with(|| self.metadata.clone());
+        Some(invby)
+    }
+}
+
+/// Why a tag is invalid: the write through `by` at `site`.
+#[derive(Clone)]
+pub(super) struct Invalidation {
+    pub(super) by: Metadata,
+    pub(super) site: Site,
+    /// The tag the write invalidated, which this one derives from; `None` if
+    /// it is this one.
+    pub(super) hit: Option<Metadata>,
 }

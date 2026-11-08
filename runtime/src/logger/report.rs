@@ -12,6 +12,9 @@ pub(super) struct Violation {
     site: Site,
     by_tag: Tag,
     by_site: Site,
+    /// The tag the write invalidated, when `tag` only derives from it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    hit_tag: Option<Tag>,
 }
 
 impl Violation {
@@ -22,6 +25,7 @@ impl Violation {
             site: Site::from(&violation.site),
             by_tag: Tag::from_metadata(&violation.by_metadata),
             by_site: Site::from(&violation.by_site),
+            hit_tag: violation.hit.as_ref().map(Tag::from_metadata),
         }
     }
 }
