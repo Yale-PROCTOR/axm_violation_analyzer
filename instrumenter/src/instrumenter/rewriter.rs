@@ -1,4 +1,4 @@
-use super::hook_sites::{HookSites, HookSite, ArgsKind};
+use super::hook_sites::{HookSites, HookSite, ArgsKind, RangeArg};
 use super::named_local::NamedLocal;
 use super::extern_rewriter::{intrinsic_effect, is_instrumented, IntrinsicEffect};
 use rustc_abi::ExternAbi;
@@ -37,6 +37,7 @@ pub struct OffsetRewriter<'tcx, 'a> {
     fn_exit: DefId,
     addr_of: DefId,
     ptr_copy: DefId,
+    field_of: DefId,
     load: DefId,
     read: DefId,
     write: DefId,
@@ -60,6 +61,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             fn_exit: resolve("axm_fn_exit"),
             addr_of: resolve("axm_addr_of"),
             ptr_copy: resolve("axm_ptr_copy"),
+            field_of: resolve("axm_field_of"),
             load: resolve("axm_load"),
             read: resolve("axm_read"),
             write: resolve("axm_write"),
@@ -67,7 +69,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         }
     }
 
-    pub fn run(&self) -> HookSites {
+    pub fn run(&self) -> HookSites<'tcx> {
         let mut sites = HookSites::new();
 
         for (bb_idx, bb_data) in self.body.basic_blocks.iter_enumerated() {
@@ -82,14 +84,17 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 ));
             }
 
-            for stmt in &bb_data.statements {
+            for (position, stmt) in bb_data.statements.iter().enumerate() {
+                sites.at(position);
                 self.classify_statement(stmt, &mut sites);
             }
             
             let terminator = bb_data.terminator();
+            sites.at(bb_data.statements.len());
             self.classify_terminator(terminator, &mut sites);
 
             if let TerminatorKind::Return = terminator.kind {
+                sites.at(bb_data.statements.len());
                 sites.push(self.hooksite_id(self.fn_exit, vec![], None, terminator.source_info.span));
             }
         }
@@ -110,7 +115,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
     /// Kept: the hooks binding a call's arguments (they count the bound
     /// arguments, `Frames::current`), pointer-typed locals, and the return
     /// place, whose origin a caller's `call_ret` reads.
-    fn drop_unobservable_assignments(&self, sites: &mut HookSites) {
+    fn drop_unobservable_assignments(&self, sites: &mut HookSites<'tcx>) {
         let is_assignment = |site: &HookSite| {
             site.hook_fn() == self.direct_write || site.hook_fn() == self.load
         };
@@ -159,7 +164,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         );
     }
 
-    fn classify_terminator(&self, terminator: &Terminator<'tcx>, sites: &mut HookSites) {
+    fn classify_terminator(&self, terminator: &Terminator<'tcx>, sites: &mut HookSites<'tcx>) {
         let span = terminator.source_info.span;
 
         match &terminator.kind {
@@ -183,6 +188,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 // TODO: We currently cannot handle indirect destinations and assume there is no projection
                 assert!(!destination.is_indirect());
 
+                sites.after_terminator();
                 sites.push(
                     self.hooksite_id(self.call_ret, vec![destination.local], None, terminator.source_info.span)
                 );
@@ -191,7 +197,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         }
     }
 
-    fn classify_statement(&self, stmt: &Statement<'tcx>, sites: &mut HookSites) {
+    fn classify_statement(&self, stmt: &Statement<'tcx>, sites: &mut HookSites<'tcx>) {
         let span = stmt.source_info.span;
         
         match &stmt.kind {
@@ -209,9 +215,12 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         rvalue: &Rvalue<'tcx>,
         func: Option<&Operand<'tcx>>,
         span: Span,
-        sites: &mut HookSites,
+        sites: &mut HookSites<'tcx>,
     ) {
         let local_decls = &self.body.local_decls;
+        // What an assignment writes: a place of this body, or, when binding a
+        // call's argument, the callee's parameter, whose memory is not known here.
+        let written = if func.is_some() { RangeArg::Unbounded } else { RangeArg::Place(*place) };
 
         // *p = x
         if place.is_indirect() {
@@ -227,31 +236,23 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 _ => {}
             }
 
-            sites.push(self.hooksite_id(self.write, vec![place.local], func, span));
+            sites.push(
+                self.hooksite_id(self.write, vec![place.local], func, span)
+                    .with_range(RangeArg::Place(*place)),
+            );
             return;
         }
 
         match rvalue {
-            // p = &raw const x, p = &raw mut x
-            Rvalue::RawPtr(_, referent) => {
-                let hook_fn = 
-                    if !Self::place_deref(referent) { self.addr_of } else { self.ptr_copy };
-                
-                sites.push(self.hooksite_id(hook_fn, vec![place.local, referent.local], func, span))
-            }
-
-            // p = &x, p = &mut x
-            Rvalue::Ref(_, _, referent) => {
-                let hook_fn = 
-                    if !Self::place_deref(referent) { self.addr_of } else { self.ptr_copy };
-                
-                sites.push(self.hooksite_id(hook_fn, vec![place.local, referent.local], func, span))
+            // p = &raw const x, p = &raw mut x, p = &x, p = &mut x
+            Rvalue::RawPtr(_, referent) | Rvalue::Ref(_, _, referent) => {
+                sites.push(self.borrow(place.local, referent, func, span))
             }
 
             // x = *p
             Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
                 sites.push(self.hooksite_id(self.read, vec![src.local], None, span));
-                sites.push(self.hooksite_id(self.load, vec![place.local], func, span));
+                sites.push(self.hooksite_id(self.load, vec![place.local], func, span).with_range(written));
             }
 
             // p = q
@@ -278,7 +279,10 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                         sites.push(self.hooksite_id(self.ptr_copy, vec![place.local, src], func, span));
                     }
                     IntrinsicEffect::Scalar => {
-                        sites.push(self.hooksite_id(self.direct_write, vec![place.local], func, span));
+                        sites.push(
+                            self.hooksite_id(self.direct_write, vec![place.local], func, span)
+                                .with_range(written),
+                        );
                     }
                 }
             }
@@ -288,24 +292,54 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 if Self::is_ptr_like(constant.const_.ty()) =>
             {
                 let local = self.alloc_reserved_local(sites);
-                sites.push(self.hooksite_id(self.addr_of, vec![place.local, local], func, span))
+                sites.push(
+                    self.hooksite_id(self.addr_of, vec![place.local, local], func, span)
+                        .with_range(RangeArg::Unbounded),
+                )
             }
 
-            // x = 1
+            // x = 1, x.f = 1
             _ => {
-                sites.push(self.hooksite_id(self.direct_write, vec![place.local], func, span))
+                sites.push(
+                    self.hooksite_id(self.direct_write, vec![place.local], func, span)
+                        .with_range(written),
+                )
             }
         }
     }
 
-    fn alloc_reserved_local(&self, sites: &mut HookSites) -> Local {
+    /// The hook of `p = &referent`. A borrow covers the part of its object
+    /// that the borrow checker tells apart: a field narrows it, while an
+    /// index does not (`&mut a[0]` and `&mut a[1]` conflict), so the extent
+    /// is the place cut after its last field. Without a field, a borrow of a
+    /// local covers the whole local, and one through a pointer (`&*q`,
+    /// `&(*q)[i]`) the extent of the pointer's tag.
+    fn borrow(&self, dst: Local, referent: &Place<'tcx>, func: Option<&Operand<'tcx>>, span: Span) -> HookSite<'tcx> {
+        let field = referent.projection.iter().rposition(|elem| matches!(elem, ProjectionElem::Field(..)));
+        let extent = field.map(|i| Place {
+            local: referent.local,
+            projection: self.tcx.mk_place_elems(&referent.projection[..=i]),
+        });
+
+        match (Self::place_deref(referent), extent) {
+            (true, None) => self.hooksite_id(self.ptr_copy, vec![dst, referent.local], func, span),
+            (true, Some(extent)) => self
+                .hooksite_id(self.field_of, vec![dst, referent.local], func, span)
+                .with_range(RangeArg::Place(extent)),
+            (false, extent) => self
+                .hooksite_id(self.addr_of, vec![dst, referent.local], func, span)
+                .with_range(RangeArg::Place(extent.unwrap_or_else(|| Place::from(referent.local)))),
+        }
+    }
+
+    fn alloc_reserved_local(&self, sites: &mut HookSites<'tcx>) -> Local {
         let reserved = sites.num_reserved();
         let idx = self.body.local_decls.len() + *reserved;
         *reserved += 1;
         Local::from_usize(idx)
     }
 
-    fn indirect_reads(&self, operands: &[&Operand<'tcx>], func: Option<&Operand<'tcx>>, span: Span, sites: &mut HookSites) {
+    fn indirect_reads(&self, operands: &[&Operand<'tcx>], func: Option<&Operand<'tcx>>, span: Span, sites: &mut HookSites<'tcx>) {
         operands
             .iter()
             .for_each(|op| match op {
@@ -347,11 +381,11 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         }
     }
 
-    fn hooksite_consts(hook_fn: DefId, values: Vec<usize>, span: Span) -> HookSite {
+    fn hooksite_consts(hook_fn: DefId, values: Vec<usize>, span: Span) -> HookSite<'tcx> {
         HookSite::new(hook_fn, ArgsKind::Consts(values), span, false)
     }
 
-    fn hooksite_id(&self, hook_fn: DefId, args: Vec<Local>, mut func: Option<&Operand<'tcx>>, span: Span) -> HookSite {
+    fn hooksite_id(&self, hook_fn: DefId, args: Vec<Local>, mut func: Option<&Operand<'tcx>>, span: Span) -> HookSite<'tcx> {
         let binds_arg = func.is_some();
         let args = args.into_iter().map(|arg| {
             NamedLocal::new(self.tcx, self.body, arg, &mut func)
@@ -371,7 +405,10 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         }
     }
 
+    /// Whether a borrowed place is reached through the pointer in its local
+    /// (`*q`, `(*q).f`, `(*q)[i]`): the borrow then derives from that
+    /// pointer's tag, not from the local's own storage.
     fn place_deref(referent: &Place) -> bool {
-        referent.projection.as_slice() == [ProjectionElem::Deref]
+        referent.projection.first() == Some(&ProjectionElem::Deref)
     }
 }

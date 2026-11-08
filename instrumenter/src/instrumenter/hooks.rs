@@ -1,10 +1,10 @@
-use super::hook_sites::{HookSites, HookSite, ArgsKind};
+use super::hook_sites::{HookSites, HookSite, ArgsKind, RangeArg};
 use super::named_local::NamedLocal;
 use rustc_middle::mir::interpret::Allocation;
 use rustc_middle::mir::{
-    AggregateKind, BasicBlock, BasicBlockData, Body, CallSource, Const, ConstOperand, ConstValue,
-    LocalDecl, Operand, Place, Rvalue, SourceInfo, Statement, StatementKind, 
-    Terminator, TerminatorKind, UnwindAction, UnwindTerminateReason,
+    AggregateKind, BasicBlock, BasicBlockData, Body, CallSource, CastKind, Const, ConstOperand,
+    ConstValue, LocalDecl, NullOp, Operand, Place, RawPtrKind, Rvalue, SourceInfo, Statement,
+    StatementKind, Terminator, TerminatorKind, UnwindAction, UnwindTerminateReason,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::{Span, DUMMY_SP};
@@ -22,7 +22,7 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         Self { tcx, body }
     }
 
-    pub(super) fn inject(&mut self, mut sites: HookSites) {
+    pub(super) fn inject(&mut self, mut sites: HookSites<'tcx>) {
         self.reserve_locals(&mut sites);
 
         for (bb_idx, bb_sites) in sites.into_iter() {
@@ -30,10 +30,10 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         }
     }
 
-    fn inject_bb_sites(&mut self, bb_idx: BasicBlock, mut bb_sites: Vec<HookSite>) {
-        let Some(last) = bb_sites.pop() else {
+    fn inject_bb_sites(&mut self, bb_idx: BasicBlock, bb_sites: Vec<HookSite<'tcx>>) {
+        if bb_sites.is_empty() {
             return;
-        };
+        }
 
         // Hooks share the cleanup-ness of the block they instrument: a hook in front of
         // a cleanup block is where unwinding enters, so it must be a cleanup block too
@@ -41,54 +41,71 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         // cleanup; an unwind edge into an unmarked one is invalid IR, on which LLVM's
         // instruction selection spins forever).
         let is_cleanup = self.body.basic_blocks[bb_idx].is_cleanup;
+        let num_statements = self.body.basic_blocks[bb_idx].statements.len();
 
-        let call_target = match &self.body.basic_blocks[bb_idx].terminator().kind {
-            TerminatorKind::Call { target, .. } => Some(*target),
-            _ => None,
-        };
-
-        match call_target {
-            Some(old_target) => {
-                let terminator_bb = self.generate_hook(&last, old_target, is_cleanup);
-                let new_bb_idx = self.body.basic_blocks_mut().push(terminator_bb);
-
-                if let TerminatorKind::Call { target, .. } =
-                    &mut self.body.basic_blocks_mut()[bb_idx].terminator_mut().kind
-                {
-                    *target = Some(new_bb_idx);
-                }
-            },
-            None => {
-                self.inject_site(bb_idx, &last, is_cleanup);
+        // Sites after the terminator, a call: on its return edge.
+        let (after, before): (Vec<_>, Vec<_>) =
+            bb_sites.into_iter().partition(|site| site.position() > num_statements);
+        if !after.is_empty() {
+            let TerminatorKind::Call { target, .. } = self.body.basic_blocks[bb_idx].terminator().kind else {
+                panic!("hook sites after a terminator that is not a call");
+            };
+            let first = self.chain(&after, target, is_cleanup);
+            if let TerminatorKind::Call { target, .. } =
+                &mut self.body.basic_blocks_mut()[bb_idx].terminator_mut().kind
+            {
+                *target = first;
             }
         }
 
-        for site in bb_sites.iter().rev() {
-            self.inject_site(bb_idx, site, is_cleanup);
+        // Each group of sites runs right before its statement: split the block
+        // there, from the last position to the first, so that the positions
+        // still to split keep indexing the block's remaining statements.
+        let mut groups: Vec<(usize, Vec<HookSite<'tcx>>)> = Vec::new();
+        for site in before {
+            match groups.last_mut() {
+                Some((position, group)) if *position == site.position() => group.push(site),
+                _ => groups.push((site.position(), vec![site])),
+            }
         }
-
+        for (position, group) in groups.into_iter().rev() {
+            let span = group[0].span();
+            let block = &mut self.body.basic_blocks_mut()[bb_idx];
+            let tail = BasicBlockData {
+                statements: block.statements.split_off(position),
+                terminator: block.terminator.take(),
+                is_cleanup,
+            };
+            let tail = self.body.basic_blocks_mut().push(tail);
+            let first = self.chain(&group, Some(tail), is_cleanup).unwrap();
+            self.body.basic_blocks_mut()[bb_idx].terminator = Some(Terminator {
+                source_info: SourceInfo::outermost(span),
+                kind: TerminatorKind::Goto { target: first },
+            });
+        }
     }
 
-    fn inject_site(&mut self, bb_idx: BasicBlock, site: &HookSite, is_cleanup: bool) {
-        let bb_data = std::mem::replace(
-            &mut self.body.basic_blocks_mut()[bb_idx], 
-            BasicBlockData::new(None, false)
-        );
-        let new_bb_idx = self.body.basic_blocks_mut().push(bb_data);
-        let hook_bb = self.generate_hook(site, Some(new_bb_idx), is_cleanup);
-        self.body.basic_blocks_mut()[bb_idx] = hook_bb;
+    /// Blocks calling the hooks of `sites` in order, then going to `target`;
+    /// returns the first, or `target` if there are no sites.
+    fn chain(&mut self, sites: &[HookSite<'tcx>], target: Option<BasicBlock>, is_cleanup: bool) -> Option<BasicBlock> {
+        let mut next = target;
+        for site in sites.iter().rev() {
+            let hook_bb = self.generate_hook(site, next, is_cleanup);
+            next = Some(self.body.basic_blocks_mut().push(hook_bb));
+        }
+        next
     }
 
     fn generate_hook(
         &mut self,
-        site: &HookSite,
+        site: &HookSite<'tcx>,
         target: Option<BasicBlock>,
         is_cleanup: bool,
     ) -> BasicBlockData<'tcx> {
         let span = site.span();
         let mut statements = Vec::new();
 
-        let args: Vec<Spanned<Operand<'tcx>>> = 
+        let mut args: Vec<Spanned<Operand<'tcx>>> = 
             match site.args() {
                 ArgsKind::Identity(args) => {
                     args
@@ -109,6 +126,11 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
                         .collect()
                 }
             };
+
+        if let Some(range) = site.range() {
+            let operand = self.range_operand(&mut statements, range, span);
+            args.push(Spanned { node: operand, span });
+        }
 
         let ret_local = self.body.local_decls.push(LocalDecl::new(self.tcx.types.unit, span));
         let destination = Place::from(ret_local);
@@ -166,6 +188,65 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         Operand::Move(Place::from(tmp))
     }
 
+    /// `(address, size)` of a range, as a `(usize, usize)` tuple. The address
+    /// is taken as rustc's own alignment checks do (`&raw const place as
+    /// *const ()`, transmuted to `usize`); the size is `size_of` the place's
+    /// type, evaluated at run time, so it holds in generic code too. An
+    /// unsized place, or an unbounded range, is `(0, usize::MAX)`.
+    fn range_operand(&mut self, statements: &mut Vec<Statement<'tcx>>, range: &RangeArg<'tcx>, span: Span) -> Operand<'tcx> {
+        let tcx = self.tcx;
+        let usize_ty = tcx.types.usize;
+        let unbounded = (self.uint_operand(usize_ty, 0), self.uint_operand(usize_ty, usize::MAX as u128));
+
+        let (addr, size) = match range {
+            RangeArg::Unbounded => unbounded,
+            RangeArg::Place(place) => {
+                let ty = place.ty(&self.body.local_decls, tcx).ty;
+                let typing_env = ty::TypingEnv::post_analysis(tcx, self.body.source.def_id());
+                if !ty.is_sized(tcx, typing_env) {
+                    unbounded
+                } else {
+                    let raw_ty = Ty::new_imm_ptr(tcx, ty);
+                    let unit_ptr_ty = Ty::new_imm_ptr(tcx, tcx.types.unit);
+                    let raw = self.push_temp(statements, raw_ty, Rvalue::RawPtr(RawPtrKind::Const, *place), span);
+                    let thin = self.push_temp(
+                        statements,
+                        unit_ptr_ty,
+                        Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(Place::from(raw)), unit_ptr_ty),
+                        span,
+                    );
+                    let addr = self.push_temp(
+                        statements,
+                        usize_ty,
+                        Rvalue::Cast(CastKind::Transmute, Operand::Move(Place::from(thin)), usize_ty),
+                        span,
+                    );
+                    let size = self.push_temp(statements, usize_ty, Rvalue::NullaryOp(NullOp::SizeOf, ty), span);
+                    (Operand::Move(Place::from(addr)), Operand::Move(Place::from(size)))
+                }
+            }
+        };
+
+        let tuple_ty = Ty::new_tup(tcx, &[usize_ty, usize_ty]);
+        let fields: IndexVec<FieldIdx, Operand<'tcx>> = [addr, size].into_iter().collect();
+        let tuple = self.push_temp(
+            statements,
+            tuple_ty,
+            Rvalue::Aggregate(Box::new(AggregateKind::Tuple), fields),
+            span,
+        );
+        Operand::Move(Place::from(tuple))
+    }
+
+    fn push_temp(&mut self, statements: &mut Vec<Statement<'tcx>>, ty: Ty<'tcx>, rvalue: Rvalue<'tcx>, span: Span) -> rustc_middle::mir::Local {
+        let tmp = self.body.local_decls.push(LocalDecl::new(ty, span));
+        statements.push(Statement {
+            source_info: SourceInfo::outermost(span),
+            kind: StatementKind::Assign(Box::new((Place::from(tmp), rvalue))),
+        });
+        tmp
+    }
+
     fn str_operand(&self, s: &str) -> Operand<'tcx> {
         let alloc = Allocation::from_bytes_byte_aligned_immutable(s.as_bytes(), ());
         let alloc_id = self.tcx.reserve_and_set_memory_alloc(self.tcx.mk_const_alloc(alloc));
@@ -188,7 +269,7 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         }))
     }
 
-    fn reserve_locals(&mut self, sites: &mut HookSites) {
+    fn reserve_locals(&mut self, sites: &mut HookSites<'tcx>) {
         for _ in 0..*sites.num_reserved() {
             self.body.local_decls.push(LocalDecl::new(self.tcx.types.unit, DUMMY_SP));
         }

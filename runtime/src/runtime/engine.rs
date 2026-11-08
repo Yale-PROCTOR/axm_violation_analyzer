@@ -1,4 +1,4 @@
-use super::tag::{Tag, TagId};
+use super::tag::{Range, Tag, TagId};
 use super::local::{NamedLocal, Site, Local};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
 use super::frames::{CalleeKind, Frames, Frame};
@@ -168,6 +168,7 @@ impl Engine {
 
         let tag_id = self.register_tag(Tag {
             root: TagId::default(),
+            extent: Range::ALL,
             parent: None,
             invby: None,
             metadata,
@@ -185,19 +186,23 @@ impl Engine {
         tag_id
     }
 
-    fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Site) {
+    /// Derives a child of `src_id` for `dst`, covering `extent`, or the same
+    /// bytes as its parent if `None`.
+    fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Site, extent: Option<Range>) {
         // Skip the source's dead links now, so that chains stay short even
         // when nothing is written through them (`lineage` skips them too).
         self.live_parent(src_id);
 
         let src = &self.tags[&src_id];
         let root = src.root;
+        let extent = extent.unwrap_or(src.extent);
         let invby = src.invby.clone();
 
         let metadata = dst.metadata(site);
         
         let derived_tag = self.register_tag(Tag {
             root,
+            extent,
             parent: Some(src_id),
             invby,
             metadata,
@@ -256,7 +261,9 @@ impl Engine {
         self.access(tag_id, site, ActionKind::Read);
     }
 
-    fn write_tag(&mut self, tag_id: TagId, site: &Site) {
+    /// A write of the bytes `at` through `tag_id`: invalidates the valid tags
+    /// of its root outside its lineage that cover any of these bytes.
+    fn write_tag(&mut self, tag_id: TagId, site: &Site, at: Range) {
         if !self.access(tag_id, site, ActionKind::Write) {
             return;
         }
@@ -273,8 +280,9 @@ impl Engine {
         let lineage = self.lineage(tag_id);
         let mut invalid_tags = Vec::new();
 
+        let tags = &self.tags;
         if let Some(valid) = self.valid_by_root.get_mut(&root) {
-            valid.retain(|id| lineage.contains(id) || {
+            valid.retain(|id| lineage.contains(id) || !tags[id].extent.overlaps(&at) || {
                 invalid_tags.push(*id);
                 false
             });
@@ -342,7 +350,7 @@ impl Engine {
 
         match ret {
             // The derived tag holds `ret`, which so outlives the callee's frame.
-            Some(ret) => self.derive(ret, dst, site),
+            Some(ret) => self.derive(ret, dst, site, None),
             _ => {
                 // An instrumented callee records why its return value is
                 // untracked; otherwise the callee kind tells.
@@ -389,6 +397,7 @@ impl Engine {
         let tag_id = self.register_tag(
             Tag {
                 root: TagId::default(),
+                extent: Range::ALL,
                 parent: None,
                 invby: None,
                 metadata,
@@ -415,21 +424,30 @@ impl Engine {
 
     /// `loc` is assigned a value that is not derived from a tracked pointer:
     /// any tag it held is stale.
-    fn assign_untracked(&mut self, loc: NamedLocal, site: Site, reason: Reason) {
+    /// `at` is the part of `loc` written: all of it, or a field (`x.f = ..`).
+    fn assign_untracked(&mut self, loc: NamedLocal, at: Range, site: Site, reason: Reason) {
         let root_id = self.root(loc, &site, true);
-        self.write_tag(root_id, &site);
+        self.write_tag(root_id, &site, at);
         let replaced = self.frames.top().untrack(loc.local, Origin { reason, location: site.location });
         self.release_replaced(replaced);
     }
 
-    pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Site) {
+    /// `dst = &loc..`, covering `extent` of `loc`.
+    pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, extent: Range, site: Site) {
         let root_id = self.root(loc, &site, false);
-        self.derive(root_id, dst, site);
+        self.derive(root_id, dst, site, Some(extent));
     }
 
     pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Site) {
         let src_tag = self.get_or_create_ptr_tag(&src, &site);
-        self.derive(src_tag, dst, site);
+        self.derive(src_tag, dst, site, None);
+    }
+
+    /// `dst = &(*src).f..`: a borrow of a field through `src`, covering
+    /// `extent`.
+    pub fn field_of(&mut self, dst: NamedLocal, src: NamedLocal, extent: Range, site: Site) {
+        let src_tag = self.get_or_create_ptr_tag(&src, &site);
+        self.derive(src_tag, dst, site, Some(extent));
     }
 
     pub fn read(&mut self, var: NamedLocal, site: Site) {
@@ -437,17 +455,18 @@ impl Engine {
         self.read_tag(tag_id, &site);
     }
 
-    pub fn write(&mut self, var: NamedLocal, site: Site) {
+    /// `*var.. = ..`, writing the bytes `at`.
+    pub fn write(&mut self, var: NamedLocal, at: Range, site: Site) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
-        self.write_tag(tag_id, &site);
+        self.write_tag(tag_id, &site, at);
     }
 
-    pub fn direct_write(&mut self, loc: NamedLocal, site: Site) {
-        self.assign_untracked(loc, site, Reason::Assign);
+    pub fn direct_write(&mut self, loc: NamedLocal, at: Range, site: Site) {
+        self.assign_untracked(loc, at, site, Reason::Assign);
     }
 
     /// `x = *p`: the value read from memory has no tag.
-    pub fn load(&mut self, dst: NamedLocal, site: Site) {
-        self.assign_untracked(dst, site, Reason::Load);
+    pub fn load(&mut self, dst: NamedLocal, at: Range, site: Site) {
+        self.assign_untracked(dst, at, site, Reason::Load);
     }
 }

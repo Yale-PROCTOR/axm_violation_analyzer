@@ -30,12 +30,15 @@ fn with_engine(f: impl FnOnce(&mut Engine)) {
     }
 }
 
+/// A hook taking locals as `(index, name)`, then optionally a range of memory
+/// as `(address, size)` (see `Range`).
 macro_rules! define_hook {
-    ($name:ident; $( $var:ident ),+ $(,)?) => {
+    ($name:ident; $( $var:ident ),+ $(; $range:ident)?) => {
         #[track_caller]
         #[rustc_diagnostic_item = concat!("axm_", stringify!($name))]
         pub fn $name(
-            $( $var: (u32, &'static str) ),+
+            $( $var: (u32, &'static str), )+
+            $( $range: (usize, usize), )?
         ) {
             let site = $crate::runtime::local::Site::get_site();
 
@@ -46,18 +49,22 @@ macro_rules! define_hook {
                     local: $crate::runtime::local::Local::new(local),
                 };
             )+
+            $(
+                let $range = $crate::runtime::tag::Range::new($range.0, $range.1);
+            )?
 
-            $crate::with_engine(|engine| engine.$name($( $var, )+ site));
+            $crate::with_engine(|engine| engine.$name($( $var, )+ $( $range, )? site));
         }
     };
 }
 
-define_hook!(addr_of; dst, loc);
+define_hook!(addr_of; dst, loc; extent);
 define_hook!(ptr_copy; dst, src);
+define_hook!(field_of; dst, src; extent);
 define_hook!(read; var);
-define_hook!(write; var);
-define_hook!(direct_write; loc);
-define_hook!(load; dst);
+define_hook!(write; var; at);
+define_hook!(direct_write; loc; at);
+define_hook!(load; dst; at);
 
 
 #[rustc_diagnostic_item = "axm_call_begin"]

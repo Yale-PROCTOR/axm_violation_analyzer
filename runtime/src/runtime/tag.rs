@@ -11,8 +11,35 @@ impl TagId {
     }
 }
 
+/// A range of addresses `[lo, hi)`: the bytes an access touches, or the part
+/// of an object a tag covers (its extent, issue 4, 4.2).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Range {
+    lo: usize,
+    hi: usize,
+}
+
+impl Range {
+    /// Every address: the extent of a root, and of a pointer whose object
+    /// is not known.
+    pub const ALL: Self = Self { lo: 0, hi: usize::MAX };
+
+    /// `size` bytes from `addr`; a size of `usize::MAX` reaches the end of
+    /// the address space.
+    pub fn new(addr: usize, size: usize) -> Self {
+        Self { lo: addr, hi: addr.saturating_add(size) }
+    }
+
+    pub fn overlaps(&self, other: &Self) -> bool {
+        self.lo < other.hi && other.lo < self.hi
+    }
+}
+
 pub struct Tag {
     pub(super) root: TagId,
+    /// The bytes the pointer may access without conflicting with pointers
+    /// to other bytes: what it was borrowed from, narrowed by fields only.
+    pub(super) extent: Range,
     pub(super) parent: Option<TagId>,
     pub(super) invby: Option<(Metadata, Site)>,
     pub metadata: Metadata,
