@@ -51,6 +51,8 @@ pub struct Tag {
     pub(super) parent: Option<TagId>,
     pub(super) invby: Option<(Metadata, Site)>,
     pub metadata: Metadata,
+    /// Id of the frame the tag was created in, or moved to (`remember`).
+    pub(super) frame: u64,
     /// Frame entries (`shadow`, `roots`) holding this tag. At zero, nothing
     /// can access the tag any more: it only links its children to its parent.
     pub(super) holds: u32,

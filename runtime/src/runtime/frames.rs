@@ -103,7 +103,7 @@ pub(super) struct Frames {
 #[derive(Clone, Copy)]
 pub(super) struct FrameRef {
     depth: usize,
-    id: u64,
+    pub(super) id: u64,
 }
 
 impl Frames {

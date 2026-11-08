@@ -66,6 +66,9 @@ impl From<&RuntimeSite> for Site {
 #[derive(Serialize)]
 struct Metadata {
     name: String,
+    /// The named pointer a temporary derives from; absent for a named one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    from: Option<String>,
     site: Site,
 }
 
@@ -73,6 +76,7 @@ impl From<&RuntimeMetadata> for Metadata {
     fn from(metadata: &RuntimeMetadata) -> Self {
         Self {
             name: metadata.name.to_string(),
+            from: (metadata.from != metadata.name).then(|| metadata.from.to_string()),
             site: Site::from(&metadata.site),
         }
     }

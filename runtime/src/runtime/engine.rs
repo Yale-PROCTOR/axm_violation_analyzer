@@ -1,5 +1,5 @@
 use super::tag::{Range, Tag, TagId};
-use super::local::{Metadata, NamedLocal, Site, Local};
+use super::local::{Metadata, NamedLocal, Site, Local, TEMP};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
 use super::frames::{CalleeKind, Frames, Frame, FrameRef};
 use super::hash::{FastMap, FastSet};
@@ -196,6 +196,7 @@ impl Engine {
         }
 
         let metadata = loc.metadata(site.clone());
+        let frame = self.root_frame(lhs).id;
 
         let tag_id = self.register_tag(Tag {
             root: TagId::default(),
@@ -203,6 +204,7 @@ impl Engine {
             parent: None,
             invby: None,
             metadata,
+            frame,
             holds: 0,
             children: 0,
         }, true);
@@ -229,11 +231,15 @@ impl Engine {
 
     /// A new child of `src_id`, retained for its holder (a frame entry or
     /// shadow memory), covering `extent` or the same bytes as its parent.
-    fn new_child(&mut self, src_id: TagId, metadata: Metadata, extent: Option<Range>) -> TagId {
+    fn new_child(&mut self, src_id: TagId, mut metadata: Metadata, extent: Option<Range>) -> TagId {
         // Skip the source's dead links now, so that chains stay short even
         // when nothing is written through them (`lineage` skips them too).
         self.live_parent(src_id);
 
+        let frame = self.frames.top().id;
+        if metadata.name == TEMP {
+            metadata.from = self.named_ancestor(src_id, frame);
+        }
         let src = &self.tags[&src_id];
         let root = src.root;
         let extent = extent.unwrap_or(src.extent);
@@ -245,12 +251,33 @@ impl Engine {
             parent: Some(src_id),
             invby,
             metadata,
+            frame,
             holds: 0,
             children: 0,
         }, false);
 
         self.retain(child);
         child
+    }
+
+    /// The nearest pointer named in frame `frame` that `tag_id` is or derives
+    /// from, for a temporary of that frame: ancestors created in other
+    /// frames are skipped, so that a value returned by a callee (`p.offset(1)`)
+    /// is named after the caller's pointer, not the callee's parameter.
+    fn named_ancestor(&self, tag_id: TagId, frame: u64) -> &'static str {
+        /// Bounds the walk through callees' tags; past it, the name is unknown.
+        const MAX_STEPS: usize = 64;
+        let mut current = Some(tag_id);
+        for _ in 0..MAX_STEPS {
+            let Some(tag) = current.and_then(|id| self.tags.get(&id)) else {
+                break;
+            };
+            if tag.frame == frame {
+                return tag.metadata.from;
+            }
+            current = tag.parent;
+        }
+        TEMP
     }
 
     /// `tag_id` and all its ancestors that a frame entry still holds, and
@@ -430,6 +457,7 @@ impl Engine {
         self.report_lost_lineage(var.name, origin, site);
 
         let metadata = var.metadata(site.clone());
+        let frame = self.frames.current().id;
         let tag_id = self.register_tag(
             Tag {
                 root: TagId::default(),
@@ -437,6 +465,7 @@ impl Engine {
                 parent: None,
                 invby: None,
                 metadata,
+                frame,
                 holds: 0,
                 children: 0,
             },
@@ -555,7 +584,8 @@ impl Engine {
             return;
         }
         if let Entry::Current(stored) = self.lookup(from, value) {
-            let metadata = Metadata { name: self.tags[&stored].metadata.name, site };
+            let held = &self.tags[&stored].metadata;
+            let metadata = Metadata { name: held.name, from: held.from, site };
             let child = self.new_child(stored, metadata, None);
             self.remember(to, Stored { tag: child, value });
         }
@@ -588,7 +618,9 @@ impl Engine {
     fn remember(&mut self, at: Range, stored: Stored) {
         let replaced = match self.ptr_local_at(at.lo()) {
             Some((frame, local)) => {
-                self.tags.get_mut(&stored.tag).expect("stored tag is alive").metadata.name = local.name;
+                let tag = self.tags.get_mut(&stored.tag).expect("stored tag is alive");
+                tag.metadata.rename(local.name);
+                tag.frame = frame.id;
                 self.frames.get(frame).expect("live frame").track(local.local, stored.tag)
             }
             None => self.memory.insert(at.lo(), stored).map(|old| old.tag),

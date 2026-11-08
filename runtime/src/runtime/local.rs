@@ -17,10 +17,14 @@ pub struct NamedLocal {
     pub local: Local,
 }
 
+/// The name the instrumenter gives a local without one in the debug info.
+pub const TEMP: &str = "<temp>";
+
 impl NamedLocal {
     pub(super) fn metadata(&self, site: Site) -> Metadata {
         Metadata {
             name: self.name,
+            from: self.name,
             site,
         }
     }
@@ -29,7 +33,20 @@ impl NamedLocal {
 #[derive(Clone)]
 pub struct Metadata {
     pub name: &'static str,
+    /// The nearest named pointer of its function this one derives from: its
+    /// own name, unless it is a temporary (`Engine::named_ancestor`).
+    pub from: &'static str,
     pub site: Site,
+}
+
+impl Metadata {
+    /// The tag is now held by a local named `name`.
+    pub(super) fn rename(&mut self, name: &'static str) {
+        self.name = name;
+        if name != TEMP {
+            self.from = name;
+        }
+    }
 }
 
 /// Capture a backtrace at every hook, as upstream did, instead of only for
