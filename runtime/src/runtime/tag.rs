@@ -30,6 +30,14 @@ impl Range {
         Self { lo: addr, hi: addr.saturating_add(size) }
     }
 
+    pub fn lo(&self) -> usize {
+        self.lo
+    }
+
+    pub fn hi(&self) -> usize {
+        self.hi
+    }
+
     pub fn overlaps(&self, other: &Self) -> bool {
         self.lo < other.hi && other.lo < self.hi
     }

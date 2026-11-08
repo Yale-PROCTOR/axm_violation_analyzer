@@ -105,6 +105,7 @@ pub(super) struct LostLineage {
 #[derive(Serialize)]
 enum Reason {
     Load,
+    StaleMemory,
     Assign,
     ForeignCall,
     UninstrumentedCall,
@@ -126,6 +127,7 @@ impl LostLineage {
         Self {
             reason: match lost.origin.reason {
                 RuntimeReason::Load => Reason::Load,
+                RuntimeReason::StaleMemory => Reason::StaleMemory,
                 RuntimeReason::Assign => Reason::Assign,
                 RuntimeReason::ForeignCall => Reason::ForeignCall,
                 RuntimeReason::UninstrumentedCall => Reason::UninstrumentedCall,

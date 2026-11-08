@@ -26,6 +26,10 @@ pub enum Reason {
     /// Read from memory (`x = *p`, `x = (*s).f`): pointers stored in memory
     /// carry no tag.
     Load,
+    /// Read from memory whose shadow entry was for another pointer: the
+    /// memory was rewritten without a hook (uninstrumented code, `memmove`,
+    /// a dropped assignment hook), so its lineage is unknown.
+    StaleMemory,
     /// Assigned by a statement not classified as a pointer derivation (e.g.
     /// a copy of a generic `T`, an aggregate, an integer).
     Assign,

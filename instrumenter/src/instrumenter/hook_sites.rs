@@ -70,8 +70,8 @@ impl<'tcx> IntoIterator for HookSites<'tcx> {
 pub(super) struct HookSite<'tcx> {
     hook_fn: DefId,
     args: ArgsKind,
-    /// A last argument giving a range of memory, as `(address, size)`.
-    range: Option<RangeArg<'tcx>>,
+    /// Last arguments giving ranges of memory, each as `(address, size)`.
+    ranges: Vec<RangeArg<'tcx>>,
     /// Where in its block the hook runs (see `HookSites::at`). The hook must
     /// run right before its statement, not earlier in the block: its range
     /// is computed from locals that earlier statements may assign.
@@ -101,16 +101,17 @@ pub(super) enum RangeArg<'tcx> {
 
 impl<'tcx> HookSite<'tcx> {
     pub(super) fn new(hook_fn: DefId, args: ArgsKind, span: Span, binds_arg: bool) -> Self {
-        Self { hook_fn, args, range: None, position: 0, span, binds_arg }
+        Self { hook_fn, args, ranges: Vec::new(), position: 0, span, binds_arg }
     }
 
+    /// Appends a range argument, after the locals and earlier ranges.
     pub(super) fn with_range(mut self, range: RangeArg<'tcx>) -> Self {
-        self.range = Some(range);
+        self.ranges.push(range);
         self
     }
 
-    pub(super) fn range(&self) -> Option<&RangeArg<'tcx>> {
-        self.range.as_ref()
+    pub(super) fn ranges(&self) -> &[RangeArg<'tcx>] {
+        &self.ranges
     }
 
     pub(super) fn position(&self) -> usize {

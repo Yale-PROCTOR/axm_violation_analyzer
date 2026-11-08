@@ -127,7 +127,7 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
                 }
             };
 
-        if let Some(range) = site.range() {
+        for range in site.ranges() {
             let operand = self.range_operand(&mut statements, range, span);
             args.push(Spanned { node: operand, span });
         }

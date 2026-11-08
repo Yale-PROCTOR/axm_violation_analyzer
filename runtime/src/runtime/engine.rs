@@ -1,9 +1,9 @@
 use super::tag::{Range, Tag, TagId};
-use super::local::{NamedLocal, Site, Local};
+use super::local::{Metadata, NamedLocal, Site, Local};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
 use super::frames::{CalleeKind, Frames, Frame};
 use super::hash::{FastMap, FastSet};
-use std::collections::HashSet;
+use std::collections::{BTreeMap, HashSet};
 use std::panic::Location;
 
 pub struct Engine {
@@ -14,6 +14,11 @@ pub struct Engine {
     /// complete set of candidates for invalidation.
     valid_by_root: FastMap<TagId, FastSet<TagId>>,
     frames: Frames,
+    /// Shadow memory: the tag of each pointer value stored in memory, by the
+    /// address it is stored at. Each entry holds its tag. A load of a pointer
+    /// derives from the tag stored at its address, so pointers that pass
+    /// through memory keep their lineage (issue 4, F3).
+    memory: BTreeMap<usize, Stored>,
     /// Violations detected since the last `take_violations`.
     violations: Vec<Violation>,
     /// Lineage losses detected since the last `take_lost_lineage`.
@@ -22,6 +27,25 @@ pub struct Engine {
     reported: HashSet<(Reason, &'static Location<'static>)>,
     /// Causes already reported as violations.
     reported_violations: FastSet<Cause>,
+}
+
+/// A shadow-memory entry: the tag of the pointer stored at an address, and
+/// the pointer's value when it was stored (0: unknown, e.g. the address of an
+/// unsized place). The value tells a stale entry: memory rewritten without a
+/// hook (uninstrumented code, `memmove`, a dropped assignment hook) keeps the
+/// entry of the pointer it held before.
+#[derive(Clone, Copy)]
+struct Stored {
+    tag: TagId,
+    value: usize,
+}
+
+/// What `lookup` found at an address.
+enum Entry {
+    Current(TagId),
+    /// An entry for another pointer than the one in memory; dropped.
+    Stale,
+    None,
 }
 
 /// What identifies a violation: the access and its site, the accessed tag's
@@ -43,6 +67,7 @@ impl Engine {
             tags: FastMap::default(),
             valid_by_root: FastMap::default(),
             frames: Frames::new(),
+            memory: BTreeMap::new(),
             violations: Vec::new(),
             lost_lineage: Vec::new(),
             reported: HashSet::new(),
@@ -189,6 +214,16 @@ impl Engine {
     /// Derives a child of `src_id` for `dst`, covering `extent`, or the same
     /// bytes as its parent if `None`.
     fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Site, extent: Option<Range>) {
+        let derived_tag = self.new_child(src_id, dst.metadata(site), extent);
+        let frame = self.frames.top();
+        let replaced = frame.track(dst.local, derived_tag);
+        frame.bind();
+        self.release_replaced(replaced);
+    }
+
+    /// A new child of `src_id`, retained for its holder (a frame entry or
+    /// shadow memory), covering `extent` or the same bytes as its parent.
+    fn new_child(&mut self, src_id: TagId, metadata: Metadata, extent: Option<Range>) -> TagId {
         // Skip the source's dead links now, so that chains stay short even
         // when nothing is written through them (`lineage` skips them too).
         self.live_parent(src_id);
@@ -198,9 +233,7 @@ impl Engine {
         let extent = extent.unwrap_or(src.extent);
         let invby = src.invby.clone();
 
-        let metadata = dst.metadata(site);
-        
-        let derived_tag = self.register_tag(Tag {
+        let child = self.register_tag(Tag {
             root,
             extent,
             parent: Some(src_id),
@@ -210,11 +243,8 @@ impl Engine {
             children: 0,
         }, false);
 
-        self.retain(derived_tag);
-        let frame = self.frames.top();
-        let replaced = frame.track(dst.local, derived_tag);
-        frame.bind();
-        self.release_replaced(replaced);
+        self.retain(child);
+        child
     }
 
     /// `tag_id` and all its ancestors that a frame entry still holds, and
@@ -426,6 +456,7 @@ impl Engine {
     /// any tag it held is stale.
     /// `at` is the part of `loc` written: all of it, or a field (`x.f = ..`).
     fn assign_untracked(&mut self, loc: NamedLocal, at: Range, site: Site, reason: Reason) {
+        self.forget(at);
         let root_id = self.root(loc, &site, true);
         self.write_tag(root_id, &site, at);
         let replaced = self.frames.top().untrack(loc.local, Origin { reason, location: site.location });
@@ -457,6 +488,7 @@ impl Engine {
 
     /// `*var.. = ..`, writing the bytes `at`.
     pub fn write(&mut self, var: NamedLocal, at: Range, site: Site) {
+        self.forget(at);
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
         self.write_tag(tag_id, &site, at);
     }
@@ -468,5 +500,80 @@ impl Engine {
     /// `x = *p`: the value read from memory has no tag.
     pub fn load(&mut self, dst: NamedLocal, at: Range, site: Site) {
         self.assign_untracked(dst, at, site, Reason::Load);
+    }
+
+    /// `p = *q`, `p = (*q).f`, `p = x.f`: a pointer read from the memory
+    /// `from` into `dst`, whose bytes are `at`; `value` is the pointer in
+    /// memory. Derives from the tag stored there, like `p = r` from `r`'s;
+    /// with none, or a stale one, `p` is untracked, as by `load`.
+    pub fn load_ptr(&mut self, dst: NamedLocal, at: Range, from: Range, value: usize, site: Site) {
+        match self.lookup(from, value) {
+            Entry::Current(stored) => {
+                self.forget(at);
+                self.derive(stored, dst, site, None);
+            }
+            Entry::Stale => self.assign_untracked(dst, at, site, Reason::StaleMemory),
+            Entry::None => self.assign_untracked(dst, at, site, Reason::Load),
+        }
+    }
+
+    /// `*q = p`, `(*q).f = p`, `x.f = p`: the pointer `src`, whose value is
+    /// `value`, stored at `at`, after the write hook of the same assignment.
+    /// Like any pointer-valued assignment, the store derives a fresh child of
+    /// `src`'s tag (Store-Ptr in the semantics).
+    pub fn store_ptr(&mut self, src: NamedLocal, at: Range, value: usize, site: Site) {
+        if at == Range::ALL {
+            return;
+        }
+        let src_tag = self.get_or_create_ptr_tag(&src, &site);
+        let child = self.new_child(src_tag, src.metadata(site), None);
+        self.remember(at, Stored { tag: child, value });
+    }
+
+    /// `*q = *r` of a pointer value: a child of the tag stored at `from`, if
+    /// any, is stored at `to`, after the write hook of the same assignment;
+    /// `value` is the pointer copied.
+    pub fn copy_ptr(&mut self, to: Range, from: Range, value: usize, site: Site) {
+        if to == Range::ALL {
+            return;
+        }
+        if let Entry::Current(stored) = self.lookup(from, value) {
+            let metadata = Metadata { name: self.tags[&stored].metadata.name, site };
+            let child = self.new_child(stored, metadata, None);
+            self.remember(to, Stored { tag: child, value });
+        }
+    }
+
+    /// The entry at `from`, for the pointer `value` read there. A stale
+    /// entry is dropped, so it is found stale once.
+    fn lookup(&mut self, from: Range, value: usize) -> Entry {
+        let Some(&stored) = self.memory.get(&from.lo()) else {
+            return Entry::None;
+        };
+        if stored.value == 0 || stored.value == value {
+            return Entry::Current(stored.tag);
+        }
+        self.memory.remove(&from.lo());
+        self.release(stored.tag);
+        Entry::Stale
+    }
+
+    fn remember(&mut self, at: Range, stored: Stored) {
+        let replaced = self.memory.insert(at.lo(), stored);
+        self.release_replaced(replaced.map(|old| old.tag));
+    }
+
+    /// The bytes `at` are written: the pointers stored there, even in part,
+    /// are gone. An unbounded write (a callee's parameter) forgets nothing.
+    fn forget(&mut self, at: Range) {
+        if at == Range::ALL || self.memory.is_empty() {
+            return;
+        }
+        let first = at.lo().saturating_sub(size_of::<usize>() - 1);
+        let gone: Vec<(usize, TagId)> = self.memory.range(first..at.hi()).map(|(&k, v)| (k, v.tag)).collect();
+        for (addr, tag_id) in gone {
+            self.memory.remove(&addr);
+            self.release(tag_id);
+        }
     }
 }

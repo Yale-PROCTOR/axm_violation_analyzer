@@ -39,6 +39,10 @@ pub struct OffsetRewriter<'tcx, 'a> {
     ptr_copy: DefId,
     field_of: DefId,
     load: DefId,
+    load_ptr: DefId,
+    store_ptr: DefId,
+    store_addr: DefId,
+    copy_ptr: DefId,
     read: DefId,
     write: DefId,
     direct_write: DefId,
@@ -63,6 +67,10 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             ptr_copy: resolve("axm_ptr_copy"),
             field_of: resolve("axm_field_of"),
             load: resolve("axm_load"),
+            load_ptr: resolve("axm_load_ptr"),
+            store_ptr: resolve("axm_store_ptr"),
+            store_addr: resolve("axm_store_addr"),
+            copy_ptr: resolve("axm_copy_ptr"),
             read: resolve("axm_read"),
             write: resolve("axm_write"),
             direct_write: resolve("axm_direct_write"),
@@ -240,6 +248,36 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 self.hooksite_id(self.write, vec![place.local], func, span)
                     .with_range(RangeArg::Place(*place)),
             );
+            self.store_in_memory(place, rvalue, func, span, sites);
+            return;
+        }
+
+        // x.f = p, a[i] = p: a pointer stored in a part of a local, which is
+        // memory like any other (issue 4, F3).
+        if !place.projection.is_empty() && self.stores_ptr(rvalue) {
+            if let Some(src) = Self::ptr_source(rvalue).filter(|src| src.is_indirect()) {
+                sites.push(self.hooksite_id(self.read, vec![src.local], func, span));
+            }
+            sites.push(
+                self.hooksite_id(self.direct_write, vec![place.local], func, span)
+                    .with_range(written),
+            );
+            self.store_in_memory(place, rvalue, func, span, sites);
+            return;
+        }
+
+        // p = *q, p = (*q).f, p = x.f: a pointer read from memory.
+        if let Some(src) = Self::ptr_source(rvalue)
+            .filter(|src| !src.projection.is_empty() && self.is_ptr_value(rvalue, *src))
+        {
+            if src.is_indirect() {
+                sites.push(self.hooksite_id(self.read, vec![src.local], None, span));
+            }
+            sites.push(
+                self.hooksite_id(self.load_ptr, vec![place.local], func, span)
+                    .with_range(written)
+                    .with_range(RangeArg::Place(src)),
+            );
             return;
         }
 
@@ -304,6 +342,78 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                     self.hooksite_id(self.direct_write, vec![place.local], func, span)
                         .with_range(written),
                 )
+            }
+        }
+    }
+
+    /// The place an assignment copies a value from, possibly through a cast.
+    fn ptr_source(rvalue: &Rvalue<'tcx>) -> Option<Place<'tcx>> {
+        match rvalue {
+            Rvalue::Use(Operand::Copy(src) | Operand::Move(src))
+            | Rvalue::CopyForDeref(src)
+            | Rvalue::Cast(_, Operand::Copy(src) | Operand::Move(src), _) => Some(*src),
+            _ => None,
+        }
+    }
+
+    /// Whether `rvalue`, copied from `src`, is a pointer value: both the
+    /// source and the result are pointers (not an integer cast to one).
+    fn is_ptr_value(&self, rvalue: &Rvalue<'tcx>, src: Place<'tcx>) -> bool {
+        Self::is_ptr_like(src.ty(&self.body.local_decls, self.tcx).ty)
+            && Self::is_ptr_like(rvalue.ty(&self.body.local_decls, self.tcx))
+    }
+
+    /// Whether `rvalue` is a pointer value with a lineage worth storing: a
+    /// copy of a pointer, or a borrow.
+    fn stores_ptr(&self, rvalue: &Rvalue<'tcx>) -> bool {
+        match rvalue {
+            Rvalue::RawPtr(..) | Rvalue::Ref(..) => true,
+            _ => Self::ptr_source(rvalue).is_some_and(|src| self.is_ptr_value(rvalue, src)),
+        }
+    }
+
+    /// The hooks recording a pointer stored at `place`, after the write
+    /// hook of the assignment: `store_ptr` of a local, `copy_ptr` from other
+    /// memory, or a borrow derived into a reserved local and stored
+    /// (`store_addr`). Each passes the stored pointer's bytes, or the
+    /// referent, so the runtime knows the pointer value it stored.
+    fn store_in_memory(
+        &self,
+        place: &Place<'tcx>,
+        rvalue: &Rvalue<'tcx>,
+        func: Option<&Operand<'tcx>>,
+        span: Span,
+        sites: &mut HookSites<'tcx>,
+    ) {
+        if func.is_some() || !self.stores_ptr(rvalue) {
+            return;
+        }
+        let at = RangeArg::Place(*place);
+        match rvalue {
+            Rvalue::RawPtr(_, referent) | Rvalue::Ref(_, _, referent) => {
+                let temp = self.alloc_reserved_local(sites);
+                sites.push(self.borrow(temp, referent, None, span));
+                sites.push(
+                    self.hooksite_id(self.store_addr, vec![temp], None, span)
+                        .with_range(at)
+                        .with_range(RangeArg::Place(*referent)),
+                );
+            }
+            _ => {
+                let src = Self::ptr_source(rvalue).unwrap();
+                if src.projection.is_empty() {
+                    sites.push(
+                        self.hooksite_id(self.store_ptr, vec![src.local], None, span)
+                            .with_range(at)
+                            .with_range(RangeArg::Place(src)),
+                    );
+                } else {
+                    sites.push(
+                        Self::hooksite_ranges(self.copy_ptr, span)
+                            .with_range(at)
+                            .with_range(RangeArg::Place(src)),
+                    );
+                }
             }
         }
     }
@@ -379,6 +489,11 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             },
             _ => callee::INDIRECT,
         }
+    }
+
+    /// A hook whose arguments are only ranges, added with `with_range`.
+    fn hooksite_ranges(hook_fn: DefId, span: Span) -> HookSite<'tcx> {
+        HookSite::new(hook_fn, ArgsKind::Consts(Vec::new()), span, false)
     }
 
     fn hooksite_consts(hook_fn: DefId, values: Vec<usize>, span: Span) -> HookSite<'tcx> {
