@@ -40,6 +40,7 @@ pub struct OffsetRewriter<'tcx, 'a> {
     ptr_copy: DefId,
     field_of: DefId,
     load: DefId,
+    from_int: DefId,
     load_ptr: DefId,
     store_ptr: DefId,
     store_addr: DefId,
@@ -69,6 +70,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             ptr_copy: resolve("axm_ptr_copy"),
             field_of: resolve("axm_field_of"),
             load: resolve("axm_load"),
+            from_int: resolve("axm_from_int"),
             load_ptr: resolve("axm_load_ptr"),
             store_ptr: resolve("axm_store_ptr"),
             store_addr: resolve("axm_store_addr"),
@@ -303,6 +305,17 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 sites.push(self.hooksite_id(self.ptr_copy, vec![place.local, src.local], func, span))
             }
             
+            // p = a as *mut T, p = transmute(a): a pointer made from an
+            // integer, whose origin the analysis cannot know.
+            Rvalue::Cast(_, Operand::Copy(src) | Operand::Move(src), ty)
+                if Self::is_ptr_like(*ty) && src.ty(local_decls, self.tcx).ty.is_integral() =>
+            {
+                if src.is_indirect() {
+                    sites.push(self.hooksite_id(self.read, vec![src.local], None, span).with_range(RangeArg::Place(*src)));
+                }
+                sites.push(self.hooksite_id(self.from_int, vec![place.local], func, span).with_range(written));
+            }
+
             Rvalue::Cast(_, Operand::Copy(src) | Operand::Move(src), ty)
                 if Self::is_ptr_like(*ty) =>
             {

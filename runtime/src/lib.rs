@@ -82,6 +82,7 @@ define_hook!(read; var; at);
 define_hook!(write; var; at);
 define_hook!(direct_write; loc; at);
 define_hook!(load; dst; at);
+define_hook!(from_int; dst; at);
 
 /// `dst = *from` for a pointer value read from memory into `dst`, whose
 /// bytes are `at`.

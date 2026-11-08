@@ -55,6 +55,9 @@ pub enum Reason {
     /// Assigned by a statement not classified as a pointer derivation (e.g.
     /// a copy of a generic `T`, an aggregate, an integer).
     Assign,
+    /// Made from an integer (`a as *mut T`, a transmute): whatever pointer
+    /// the integer came from, its lineage does not follow it.
+    Integer,
     /// Returned by a foreign (C) function. A fresh root is correct for
     /// allocators, not for functions returning a pointer into an argument.
     ForeignCall,

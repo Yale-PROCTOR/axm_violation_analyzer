@@ -591,6 +591,11 @@ impl Engine {
         self.assign_untracked(dst, at, site, Reason::Load);
     }
 
+    /// `p = a as *mut T`: a pointer made from an integer has no tag.
+    pub fn from_int(&mut self, dst: NamedLocal, at: Range, site: Site) {
+        self.assign_untracked(dst, at, site, Reason::Integer);
+    }
+
     /// `p = *q`, `p = (*q).f`, `p = x.f`: a pointer read from the memory
     /// `from` into `dst`, whose bytes are `at`; `value` is the pointer in
     /// memory. Derives from the tag stored there, like `p = r` from `r`'s;
