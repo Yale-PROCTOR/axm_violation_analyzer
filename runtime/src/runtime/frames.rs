@@ -36,6 +36,9 @@ impl CalleeKind {
 }
 
 pub(super) struct Frame {
+    /// Unique among the frames of a run: tells a frame from a later one at
+    /// the same depth.
+    pub id: u64,
     pub args_left: usize,
     pub shadow: FastMap<Local, TagId>,
     pub roots: FastMap<Local, TagId>,
@@ -53,8 +56,9 @@ pub(super) struct Frame {
 }
 
 impl Frame {
-    fn new(args_left: usize, callee: CalleeKind, pending: bool, foreign: bool) -> Self {
+    fn new(id: u64, args_left: usize, callee: CalleeKind, pending: bool, foreign: bool) -> Self {
         Self {
+            id,
             args_left,
             shadow: FastMap::default(),
             roots: FastMap::default(),
@@ -89,38 +93,68 @@ impl Frame {
     }
 }
 
-pub(super) struct Frames(Vec<Frame>);
+pub(super) struct Frames {
+    frames: Vec<Frame>,
+    next_id: u64,
+}
+
+/// Where a frame is: its depth and its `id`, so that a frame popped since is
+/// not mistaken for a later one at the same depth.
+#[derive(Clone, Copy)]
+pub(super) struct FrameRef {
+    depth: usize,
+    id: u64,
+}
 
 impl Frames {
     pub(super) fn new() -> Self {
-        Self(vec![Frame::new(0, CalleeKind::Instrumented, false, false)])
+        Self { frames: vec![Frame::new(0, 0, CalleeKind::Instrumented, false, false)], next_id: 1 }
+    }
+
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
     }
 
     /// Frame for a call emitted by instrumented code (`call_begin`).
     pub(super) fn push(&mut self, args_left: usize, callee: CalleeKind) {
-        self.0.push(Frame::new(args_left, callee, true, false));
+        let id = self.next_id();
+        self.frames.push(Frame::new(id, args_left, callee, true, false));
     }
 
     /// Frame for an instrumented function entered from uninstrumented code.
     pub(super) fn push_foreign(&mut self) {
-        self.0.push(Frame::new(0, CalleeKind::Indirect, false, true));
+        let id = self.next_id();
+        self.frames.push(Frame::new(id, 0, CalleeKind::Indirect, false, true));
     }
 
     pub(super) fn pop(&mut self) -> Frame {
-        self.0.pop().unwrap()
+        self.frames.pop().unwrap()
     }
 
     pub(super) fn top(&mut self) -> &mut Frame {
-        self.0.last_mut().unwrap()
+        self.frames.last_mut().unwrap()
     }
 
     pub(super) fn current(&mut self) -> &mut Frame {
-        let n = self.0.len();
+        let depth = self.current_depth();
+        &mut self.frames[depth]
+    }
 
-        if n >= 2 && self.0[n - 1].args_left > 0 {
-            &mut self.0[n - 2]
-        } else {
-            self.top()
-        }
+    /// The frame `current` returns, as a reference that outlives the borrow.
+    pub(super) fn current_ref(&self) -> FrameRef {
+        let depth = self.current_depth();
+        FrameRef { depth, id: self.frames[depth].id }
+    }
+
+    /// The frame `frame` refers to, unless it has been popped.
+    pub(super) fn get(&mut self, frame: FrameRef) -> Option<&mut Frame> {
+        self.frames.get_mut(frame.depth).filter(|f| f.id == frame.id)
+    }
+
+    fn current_depth(&self) -> usize {
+        let n = self.frames.len();
+        if n >= 2 && self.frames[n - 1].args_left > 0 { n - 2 } else { n - 1 }
     }
 }

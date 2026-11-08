@@ -75,6 +75,7 @@ macro_rules! define_hook {
 }
 
 define_hook!(addr_of; dst, loc; extent);
+define_hook!(addr_of_ptr; dst, loc; extent);
 define_hook!(ptr_copy; dst, src);
 define_hook!(field_of; dst, src; extent);
 define_hook!(read; var);

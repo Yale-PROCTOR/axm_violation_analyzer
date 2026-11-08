@@ -1,7 +1,7 @@
 use super::tag::{Range, Tag, TagId};
 use super::local::{Metadata, NamedLocal, Site, Local};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
-use super::frames::{CalleeKind, Frames, Frame};
+use super::frames::{CalleeKind, Frames, Frame, FrameRef};
 use super::hash::{FastMap, FastSet};
 use std::collections::{BTreeMap, HashSet};
 use std::panic::Location;
@@ -19,6 +19,11 @@ pub struct Engine {
     /// derives from the tag stored at its address, so pointers that pass
     /// through memory keep their lineage (issue 4, F3).
     memory: BTreeMap<usize, Stored>,
+    /// Pointer locals whose address was taken, by address. A pointer stored
+    /// or loaded there is the local's own (`Π(ℓ_p)` in the semantics), so it
+    /// goes to or comes from the local's frame entry instead of `memory`. An
+    /// entry of a popped frame is ignored, and dropped when found.
+    ptr_locals: FastMap<usize, (FrameRef, NamedLocal)>,
     /// Violations detected since the last `take_violations`.
     violations: Vec<Violation>,
     /// Lineage losses detected since the last `take_lost_lineage`.
@@ -68,6 +73,7 @@ impl Engine {
             valid_by_root: FastMap::default(),
             frames: Frames::new(),
             memory: BTreeMap::new(),
+            ptr_locals: FastMap::default(),
             violations: Vec::new(),
             lost_lineage: Vec::new(),
             reported: HashSet::new(),
@@ -469,6 +475,17 @@ impl Engine {
         self.derive(root_id, dst, site, Some(extent));
     }
 
+    /// `dst = &loc` of a whole pointer local, whose bytes are `extent`: as
+    /// `addr_of`, and pointers stored or loaded at `loc`'s address from now
+    /// on are `loc`'s.
+    pub fn addr_of_ptr(&mut self, dst: NamedLocal, loc: NamedLocal, extent: Range, site: Site) {
+        let frame = self.frames.current_ref();
+        self.addr_of(dst, loc, extent, site);
+        if extent != Range::ALL {
+            self.ptr_locals.insert(extent.lo(), (frame, loc));
+        }
+    }
+
     pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Site) {
         let src_tag = self.get_or_create_ptr_tag(&src, &site);
         self.derive(src_tag, dst, site, None);
@@ -544,9 +561,17 @@ impl Engine {
         }
     }
 
-    /// The entry at `from`, for the pointer `value` read there. A stale
-    /// entry is dropped, so it is found stale once.
+    /// The entry at `from`, for the pointer `value` read there: the tag of
+    /// the pointer local there, or the one in `memory`. A stale entry is
+    /// dropped, so it is found stale once.
     fn lookup(&mut self, from: Range, value: usize) -> Entry {
+        if let Some((frame, local)) = self.ptr_local_at(from.lo()) {
+            let frame = self.frames.get(frame).expect("live frame");
+            return match frame.shadow.get(&local.local) {
+                Some(&tag) => Entry::Current(tag),
+                None => Entry::None,
+            };
+        }
         let Some(&stored) = self.memory.get(&from.lo()) else {
             return Entry::None;
         };
@@ -558,9 +583,27 @@ impl Engine {
         Entry::Stale
     }
 
+    /// Stores `stored` at `at`: into the frame entry of the pointer local
+    /// there, named after it, or into `memory`.
     fn remember(&mut self, at: Range, stored: Stored) {
-        let replaced = self.memory.insert(at.lo(), stored);
-        self.release_replaced(replaced.map(|old| old.tag));
+        let replaced = match self.ptr_local_at(at.lo()) {
+            Some((frame, local)) => {
+                self.tags.get_mut(&stored.tag).expect("stored tag is alive").metadata.name = local.name;
+                self.frames.get(frame).expect("live frame").track(local.local, stored.tag)
+            }
+            None => self.memory.insert(at.lo(), stored).map(|old| old.tag),
+        };
+        self.release_replaced(replaced);
+    }
+
+    /// The pointer local whose address is `addr`, if its frame is live.
+    fn ptr_local_at(&mut self, addr: usize) -> Option<(FrameRef, NamedLocal)> {
+        let &(frame, local) = self.ptr_locals.get(&addr)?;
+        if self.frames.get(frame).is_none() {
+            self.ptr_locals.remove(&addr);
+            return None;
+        }
+        Some((frame, local))
     }
 
     /// The bytes `at` are written: the pointers stored there, even in part,

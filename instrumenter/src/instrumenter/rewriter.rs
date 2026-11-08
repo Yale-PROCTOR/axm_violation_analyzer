@@ -36,6 +36,7 @@ pub struct OffsetRewriter<'tcx, 'a> {
     fn_entry: DefId,
     fn_exit: DefId,
     addr_of: DefId,
+    addr_of_ptr: DefId,
     ptr_copy: DefId,
     field_of: DefId,
     load: DefId,
@@ -64,6 +65,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             fn_entry: resolve("axm_fn_entry"),
             fn_exit: resolve("axm_fn_exit"),
             addr_of: resolve("axm_addr_of"),
+            addr_of_ptr: resolve("axm_addr_of_ptr"),
             ptr_copy: resolve("axm_ptr_copy"),
             field_of: resolve("axm_field_of"),
             load: resolve("axm_load"),
@@ -423,7 +425,9 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
     /// index does not (`&mut a[0]` and `&mut a[1]` conflict), so the extent
     /// is the place cut after its last field. Without a field, a borrow of a
     /// local covers the whole local, and one through a pointer (`&*q`,
-    /// `&(*q)[i]`) the extent of the pointer's tag.
+    /// `&(*q)[i]`) the extent of the pointer's tag. A borrow of a whole
+    /// pointer local (`&raw mut p`) uses `addr_of_ptr`, so that pointers
+    /// stored or loaded through it are the local's.
     fn borrow(&self, dst: Local, referent: &Place<'tcx>, func: Option<&Operand<'tcx>>, span: Span) -> HookSite<'tcx> {
         let field = referent.projection.iter().rposition(|elem| matches!(elem, ProjectionElem::Field(..)));
         let extent = field.map(|i| Place {
@@ -436,9 +440,16 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             (true, Some(extent)) => self
                 .hooksite_id(self.field_of, vec![dst, referent.local], func, span)
                 .with_range(RangeArg::Place(extent)),
-            (false, extent) => self
+            (false, Some(extent)) => self
                 .hooksite_id(self.addr_of, vec![dst, referent.local], func, span)
-                .with_range(RangeArg::Place(extent.unwrap_or_else(|| Place::from(referent.local)))),
+                .with_range(RangeArg::Place(extent)),
+            (false, None) => {
+                let whole_ptr = referent.projection.is_empty()
+                    && Self::is_ptr_like(self.body.local_decls[referent.local].ty);
+                let hook_fn = if whole_ptr { self.addr_of_ptr } else { self.addr_of };
+                self.hooksite_id(hook_fn, vec![dst, referent.local], func, span)
+                    .with_range(RangeArg::Place(Place::from(referent.local)))
+            }
         }
     }
 
