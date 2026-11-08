@@ -78,7 +78,7 @@ define_hook!(addr_of; dst, loc; extent);
 define_hook!(addr_of_ptr; dst, loc; extent);
 define_hook!(ptr_copy; dst, src);
 define_hook!(field_of; dst, src; extent);
-define_hook!(read; var);
+define_hook!(read; var; at);
 define_hook!(write; var; at);
 define_hook!(direct_write; loc; at);
 define_hook!(load; dst; at);

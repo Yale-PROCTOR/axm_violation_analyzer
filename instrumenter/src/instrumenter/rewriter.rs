@@ -237,7 +237,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             match rvalue {
                 // *p = *q
                 Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
-                    sites.push(self.hooksite_id(self.read, vec![src.local], func, span));
+                    sites.push(self.hooksite_id(self.read, vec![src.local], func, span).with_range(RangeArg::Place(*src)));
                 }
                 Rvalue::BinaryOp(_, operands) => {
                     let (lhs, rhs) = &**operands;
@@ -258,7 +258,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         // memory like any other (issue 4, F3).
         if !place.projection.is_empty() && self.stores_ptr(rvalue) {
             if let Some(src) = Self::ptr_source(rvalue).filter(|src| src.is_indirect()) {
-                sites.push(self.hooksite_id(self.read, vec![src.local], func, span));
+                sites.push(self.hooksite_id(self.read, vec![src.local], func, span).with_range(RangeArg::Place(src)));
             }
             sites.push(
                 self.hooksite_id(self.direct_write, vec![place.local], func, span)
@@ -273,7 +273,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             .filter(|src| !src.projection.is_empty() && self.is_ptr_value(rvalue, *src))
         {
             if src.is_indirect() {
-                sites.push(self.hooksite_id(self.read, vec![src.local], None, span));
+                sites.push(self.hooksite_id(self.read, vec![src.local], None, span).with_range(RangeArg::Place(src)));
             }
             sites.push(
                 self.hooksite_id(self.load_ptr, vec![place.local], func, span)
@@ -291,7 +291,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
 
             // x = *p
             Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) if src.is_indirect() => {
-                sites.push(self.hooksite_id(self.read, vec![src.local], None, span));
+                sites.push(self.hooksite_id(self.read, vec![src.local], None, span).with_range(RangeArg::Place(*src)));
                 sites.push(self.hooksite_id(self.load, vec![place.local], func, span).with_range(written));
             }
 
@@ -465,7 +465,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             .iter()
             .for_each(|op| match op {
                 Operand::Copy(p) | Operand::Move(p) if p.is_indirect() => {
-                    sites.push(self.hooksite_id(self.read, vec![p.local], func, span))
+                    sites.push(self.hooksite_id(self.read, vec![p.local], func, span).with_range(RangeArg::Place(*p)))
                 },
                 _ => { }
             })

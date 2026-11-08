@@ -32,6 +32,9 @@ pub struct Engine {
     reported: HashSet<(Reason, &'static Location<'static>)>,
     /// Causes already reported as violations.
     reported_violations: FastSet<Cause>,
+    /// Accesses outside an extent already recorded: (where the extent was
+    /// set, the access).
+    reported_extents: FastSet<(&'static Location<'static>, &'static Location<'static>)>,
 }
 
 /// A shadow-memory entry: the tag of the pointer stored at an address, and
@@ -79,6 +82,7 @@ impl Engine {
             lost_lineage: Vec::new(),
             reported: HashSet::new(),
             reported_violations: FastSet::default(),
+            reported_extents: FastSet::default(),
         }
     }
 
@@ -534,8 +538,10 @@ impl Engine {
         self.derive(src_tag, dst, site, Some(extent));
     }
 
-    pub fn read(&mut self, var: NamedLocal, site: Site) {
+    /// `.. = *var..`, reading the bytes `at`.
+    pub fn read(&mut self, var: NamedLocal, at: Range, site: Site) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
+        self.check_extent(tag_id, at, &site);
         self.read_tag(tag_id, &site);
     }
 
@@ -543,7 +549,26 @@ impl Engine {
     pub fn write(&mut self, var: NamedLocal, at: Range, site: Site) {
         self.forget(at);
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
+        self.check_extent(tag_id, at, &site);
         self.write_tag(tag_id, &site, at);
+    }
+
+    /// Records an access to bytes outside the extent of the pointer's tag:
+    /// the pointer left the field it was borrowed from (`container_of`, a
+    /// header before the data). Once per (extent, access) site pair.
+    fn check_extent(&mut self, tag_id: TagId, at: Range, site: &Site) {
+        let tag = &self.tags[&tag_id];
+        if tag.extent == Range::ALL || at == Range::ALL || tag.extent.contains(&at) {
+            return;
+        }
+        let set_at = tag.metadata.site.location;
+        if self.reported_extents.insert((set_at, site.location)) {
+            self.lost_lineage.push(LostLineage {
+                name: tag.metadata.name,
+                origin: Origin { reason: Reason::OutOfExtent, location: set_at },
+                first_use: Site::with_backtrace(site),
+            });
+        }
     }
 
     pub fn direct_write(&mut self, loc: NamedLocal, at: Range, site: Site) {

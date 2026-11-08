@@ -36,6 +36,11 @@ pub enum Reason {
     /// memory was rewritten without a hook (uninstrumented code, `memmove`,
     /// a dropped assignment hook), so its lineage is unknown.
     StaleMemory,
+    /// Not a lost lineage: an access through a pointer, outside the extent
+    /// it was borrowed for (a field). `location` is where the pointer got
+    /// that extent, `first_use` the access. Measured before it is reported as
+    /// a violation (issue 4, 4.2 (d)).
+    OutOfExtent,
     /// Assigned by a statement not classified as a pointer derivation (e.g.
     /// a copy of a generic `T`, an aggregate, an integer).
     Assign,

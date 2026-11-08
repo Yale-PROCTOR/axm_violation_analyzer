@@ -114,6 +114,7 @@ pub(super) struct LostLineage {
 enum Reason {
     Load,
     StaleMemory,
+    OutOfExtent,
     Assign,
     ForeignCall,
     UninstrumentedCall,
@@ -136,6 +137,7 @@ impl LostLineage {
             reason: match lost.origin.reason {
                 RuntimeReason::Load => Reason::Load,
                 RuntimeReason::StaleMemory => Reason::StaleMemory,
+                RuntimeReason::OutOfExtent => Reason::OutOfExtent,
                 RuntimeReason::Assign => Reason::Assign,
                 RuntimeReason::ForeignCall => Reason::ForeignCall,
                 RuntimeReason::UninstrumentedCall => Reason::UninstrumentedCall,

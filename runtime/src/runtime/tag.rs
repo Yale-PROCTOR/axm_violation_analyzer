@@ -41,6 +41,11 @@ impl Range {
     pub fn overlaps(&self, other: &Self) -> bool {
         self.lo < other.hi && other.lo < self.hi
     }
+
+    /// Whether every byte of `other` is in `self`.
+    pub fn contains(&self, other: &Self) -> bool {
+        self.lo <= other.lo && other.hi <= self.hi
+    }
 }
 
 pub struct Tag {
