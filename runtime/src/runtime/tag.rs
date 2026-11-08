@@ -1,3 +1,5 @@
+use std::panic::Location;
+
 use super::local::{Metadata, Site};
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -53,6 +55,9 @@ pub struct Tag {
     /// The bytes the pointer may access without conflicting with pointers
     /// to other bytes: what it was borrowed from, narrowed by fields only.
     pub(super) extent: Range,
+    /// Where `extent` was set: the borrow that narrowed it (a field), or the
+    /// tag's creation for a root.
+    pub(super) extent_site: &'static Location<'static>,
     pub(super) parent: Option<TagId>,
     pub(super) invby: Option<Invalidation>,
     pub metadata: Metadata,

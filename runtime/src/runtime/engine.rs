@@ -32,9 +32,14 @@ pub struct Engine {
     reported: HashSet<(Reason, &'static Location<'static>)>,
     /// Causes already reported as violations.
     reported_violations: FastSet<Cause>,
-    /// Accesses outside an extent already recorded: (where the extent was
-    /// set, the access).
-    reported_extents: FastSet<(&'static Location<'static>, &'static Location<'static>)>,
+    /// Accesses outside an extent already reported: the access, its site,
+    /// where the pointer was set, and where its extent was set.
+    reported_extents: FastSet<(
+        ActionKind,
+        &'static Location<'static>,
+        &'static Location<'static>,
+        &'static Location<'static>,
+    )>,
 }
 
 /// A shadow-memory entry: the tag of the pointer stored at an address, and
@@ -208,6 +213,7 @@ impl Engine {
             extent: Range::ALL,
             parent: None,
             invby: None,
+            extent_site: metadata.site.location,
             metadata,
             frame,
             holds: 0,
@@ -247,12 +253,14 @@ impl Engine {
         }
         let src = &self.tags[&src_id];
         let root = src.root;
+        let extent_site = if extent.is_some() { metadata.site.location } else { src.extent_site };
         let extent = extent.unwrap_or(src.extent);
         let invby = src.inherited_invalidation();
 
         let child = self.register_tag(Tag {
             root,
             extent,
+            extent_site,
             parent: Some(src_id),
             invby,
             metadata,
@@ -475,6 +483,7 @@ impl Engine {
                 extent: Range::ALL,
                 parent: None,
                 invby: None,
+                extent_site: metadata.site.location,
                 metadata,
                 frame,
                 holds: 0,
@@ -541,7 +550,7 @@ impl Engine {
     /// `.. = *var..`, reading the bytes `at`.
     pub fn read(&mut self, var: NamedLocal, at: Range, site: Site) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
-        self.check_extent(tag_id, at, &site);
+        self.check_extent(tag_id, at, &site, ActionKind::Read);
         self.read_tag(tag_id, &site);
     }
 
@@ -549,25 +558,27 @@ impl Engine {
     pub fn write(&mut self, var: NamedLocal, at: Range, site: Site) {
         self.forget(at);
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
-        self.check_extent(tag_id, at, &site);
+        self.check_extent(tag_id, at, &site, ActionKind::Write);
         self.write_tag(tag_id, &site, at);
     }
 
-    /// Records an access to bytes outside the extent of the pointer's tag:
+    /// Reports an access to bytes outside the extent of the pointer's tag:
     /// the pointer left the field it was borrowed from (`container_of`, a
-    /// header before the data). Once per (extent, access) site pair.
-    fn check_extent(&mut self, tag_id: TagId, at: Range, site: &Site) {
+    /// header before the data), which a reference to the field cannot do
+    /// (issue 4, 4.2 (d)). Once per access, pointer and extent site.
+    fn check_extent(&mut self, tag_id: TagId, at: Range, site: &Site, action: ActionKind) {
         let tag = &self.tags[&tag_id];
         if tag.extent == Range::ALL || at == Range::ALL || tag.extent.contains(&at) {
             return;
         }
-        let set_at = tag.metadata.site.location;
-        if self.reported_extents.insert((set_at, site.location)) {
-            self.lost_lineage.push(LostLineage {
-                name: tag.metadata.name,
-                origin: Origin { reason: Reason::OutOfExtent, location: set_at },
-                first_use: Site::with_backtrace(site),
-            });
+        let key = (action, site.location, tag.metadata.site.location, tag.extent_site);
+        if self.reported_extents.insert(key) {
+            self.violations.push(Violation::out_of_extent(
+                tag.metadata.clone(),
+                action,
+                Site::with_backtrace(site),
+                tag.extent_site,
+            ));
         }
     }
 

@@ -2,7 +2,7 @@ use serde::Serialize;
 
 use super::{
     RuntimeActionKind, RuntimeLostLineage, RuntimeMetadata, RuntimeReason, RuntimeSite,
-    RuntimeViolation,
+    RuntimeViolation, RuntimeViolationCause,
 };
 
 #[derive(Serialize)]
@@ -10,23 +10,42 @@ pub(super) struct Violation {
     tag: Tag,
     access: ActionKind,
     site: Site,
-    by_tag: Tag,
-    by_site: Site,
+    /// The invalidating write: through `by_tag`, at `by_site`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by_tag: Option<Tag>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    by_site: Option<Site>,
     /// The tag the write invalidated, when `tag` only derives from it.
     #[serde(skip_serializing_if = "Option::is_none")]
     hit_tag: Option<Tag>,
+    /// Instead of a write: the access is outside the extent `tag` was
+    /// borrowed for, set at this location (a field borrow).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    outside: Option<Location>,
 }
 
 impl Violation {
     pub(super) fn from_violation(violation: &RuntimeViolation) -> Self {
-        Self {
+        let mut report = Self {
             tag: Tag::from_metadata(&violation.tag),
             access: ActionKind::from(&violation.access),
             site: Site::from(&violation.site),
-            by_tag: Tag::from_metadata(&violation.by_metadata),
-            by_site: Site::from(&violation.by_site),
-            hit_tag: violation.hit.as_ref().map(Tag::from_metadata),
+            by_tag: None,
+            by_site: None,
+            hit_tag: None,
+            outside: None,
+        };
+        match &violation.cause {
+            RuntimeViolationCause::Write { by_metadata, by_site, hit } => {
+                report.by_tag = Some(Tag::from_metadata(by_metadata));
+                report.by_site = Some(Site::from(by_site));
+                report.hit_tag = hit.as_ref().map(Tag::from_metadata);
+            }
+            RuntimeViolationCause::OutOfExtent { extent_site } => {
+                report.outside = Some(Location::from(*extent_site));
+            }
         }
+        report
     }
 }
 
@@ -114,7 +133,6 @@ pub(super) struct LostLineage {
 enum Reason {
     Load,
     StaleMemory,
-    OutOfExtent,
     Assign,
     ForeignCall,
     UninstrumentedCall,
@@ -130,6 +148,16 @@ struct Location {
     column: u32,
 }
 
+impl From<&'static std::panic::Location<'static>> for Location {
+    fn from(location: &'static std::panic::Location<'static>) -> Self {
+        Self {
+            file: location.file().to_string(),
+            line: location.line(),
+            column: location.column(),
+        }
+    }
+}
+
 impl LostLineage {
     pub(super) fn from_lost_lineage(lost: &RuntimeLostLineage) -> Self {
         let location = lost.origin.location;
@@ -137,7 +165,6 @@ impl LostLineage {
             reason: match lost.origin.reason {
                 RuntimeReason::Load => Reason::Load,
                 RuntimeReason::StaleMemory => Reason::StaleMemory,
-                RuntimeReason::OutOfExtent => Reason::OutOfExtent,
                 RuntimeReason::Assign => Reason::Assign,
                 RuntimeReason::ForeignCall => Reason::ForeignCall,
                 RuntimeReason::UninstrumentedCall => Reason::UninstrumentedCall,
@@ -147,11 +174,7 @@ impl LostLineage {
                 RuntimeReason::ExternParam | RuntimeReason::Unknown => Reason::Unknown,
             },
             name: lost.name.to_string(),
-            site: Location {
-                file: location.file().to_string(),
-                line: location.line(),
-                column: location.column(),
-            },
+            site: Location::from(location),
             first_use: Site::from(&lost.first_use),
         }
     }

@@ -7,11 +7,23 @@ pub struct Violation {
     pub tag: Metadata,
     pub access: ActionKind,
     pub site: Site,
-    pub by_metadata: Metadata,
-    pub by_site: Site,
-    /// The tag the write invalidated, when the accessed one only derives
-    /// from it (e.g. a pointer passed to the callee where it is used).
-    pub hit: Option<Metadata>,
+    pub cause: ViolationCause,
+}
+
+/// Why an access is a violation.
+pub enum ViolationCause {
+    /// The tag was invalidated by the write through `by_metadata` at
+    /// `by_site`.
+    Write {
+        by_metadata: Metadata,
+        by_site: Site,
+        /// The tag the write invalidated, when the accessed one only derives
+        /// from it (e.g. a pointer passed to the callee where it is used).
+        hit: Option<Metadata>,
+    },
+    /// The access reaches bytes outside the extent the pointer was borrowed
+    /// for (a field), set at `extent_site`.
+    OutOfExtent { extent_site: &'static Location<'static> },
 }
 
 impl Violation {
@@ -19,9 +31,13 @@ impl Violation {
         tag: Metadata, access: ActionKind, site: Site, by_metadata: Metadata, by_site: Site,
         hit: Option<Metadata>,
     ) -> Self {
-        Self {
-            tag, access, site, by_metadata, by_site, hit
-        }
+        Self { tag, access, site, cause: ViolationCause::Write { by_metadata, by_site, hit } }
+    }
+
+    pub(super) fn out_of_extent(
+        tag: Metadata, access: ActionKind, site: Site, extent_site: &'static Location<'static>,
+    ) -> Self {
+        Self { tag, access, site, cause: ViolationCause::OutOfExtent { extent_site } }
     }
 }
 
@@ -36,11 +52,6 @@ pub enum Reason {
     /// memory was rewritten without a hook (uninstrumented code, `memmove`,
     /// a dropped assignment hook), so its lineage is unknown.
     StaleMemory,
-    /// Not a lost lineage: an access through a pointer, outside the extent
-    /// it was borrowed for (a field). `location` is where the pointer got
-    /// that extent, `first_use` the access. Measured before it is reported as
-    /// a violation (issue 4, 4.2 (d)).
-    OutOfExtent,
     /// Assigned by a statement not classified as a pointer derivation (e.g.
     /// a copy of a generic `T`, an aggregate, an integer).
     Assign,
