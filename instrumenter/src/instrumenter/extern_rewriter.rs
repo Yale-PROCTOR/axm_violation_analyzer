@@ -11,7 +11,7 @@ pub fn instrument_def(tcx: TyCtxt<'_>, def: DefId) -> bool {
     let path = tcx.def_path(def);
     matches!(
         path.data.first().and_then(|segment| segment.data.get_opt_name()),
-        Some(sym::ptr | sym::slice)
+        Some(sym::ptr | sym::slice | sym::option)
     )
 }
 
