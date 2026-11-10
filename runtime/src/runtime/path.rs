@@ -27,10 +27,6 @@ impl Path {
         (self.0 & 0xff) as usize
     }
 
-    pub fn is_empty(self) -> bool {
-        self.len() == 0
-    }
-
     pub fn field(self, depth: usize) -> Option<u8> {
         (depth < self.len()).then(|| ((self.0 >> (8 * (depth + 1))) & 0xff) as u8)
     }
@@ -81,10 +77,6 @@ impl Path {
             out = out.child(self.field(d).unwrap()).unwrap();
         }
         out
-    }
-
-    pub fn raw(self) -> u64 {
-        self.0
     }
 
     fn mask(n: usize) -> u64 {

@@ -45,10 +45,6 @@ impl Engine {
     pub fn take_lost_lineage(&mut self) -> Vec<LostLineage> {
         std::mem::take(&mut self.lost_lineage)
     }
-
-    pub fn live_tags(&self) -> usize {
-        self.tags.len()
-    }
 }
 
 impl Engine {
@@ -391,21 +387,6 @@ impl Engine {
     pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
         let src_tag = self.get_or_create_ptr_tag(&src, &site);
         self.derive(src_tag, src.deref.unwrap_or(Path::EMPTY), &dst, site);
-    }
-
-    pub fn leaf_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
-        let slot = src.slot();
-        let frame = self.frames.current();
-        match frame.shadow.get(slot) {
-            Some(tag) => self.derive(tag, Path::EMPTY, &dst, site),
-            None => {
-                let origin = frame.origins.nearest(slot).unwrap_or(Origin {
-                    reason: Reason::Unknown,
-                    location: site.location,
-                });
-                self.frames.top().untrack_range(dst.local, dst.path, origin);
-            }
-        }
     }
 
     pub fn read(&mut self, var: NamedLocal, site: Arc<Site>) {

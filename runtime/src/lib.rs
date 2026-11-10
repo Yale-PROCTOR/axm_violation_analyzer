@@ -37,7 +37,6 @@ macro_rules! define_hook {
 
 define_hook!(addr_of; dst, loc);
 define_hook!(ptr_copy; dst, src);
-define_hook!(leaf_copy; dst, src);
 define_hook!(slot_copy; dst, src);
 define_hook!(fresh_ptr; dst);
 define_hook!(foreign_ret; dst);
