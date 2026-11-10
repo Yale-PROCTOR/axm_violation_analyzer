@@ -70,6 +70,37 @@ pub fn heap_copy(dst_addr: usize, src_addr: usize, value: usize) {
     with_engine(|engine| engine.heap_copy(dst_addr, src_addr, value, site));
 }
 
+#[track_caller]
+#[rustc_diagnostic_item = "axm_extern_access"]
+pub fn extern_access(var: PlaceArg, value: usize, kind: usize) {
+    let site = Arc::new(Site::get_site());
+    let var = NamedLocal::from_raw(var);
+    with_engine(|engine| engine.extern_access(var, value, kind, site));
+}
+
+#[track_caller]
+#[rustc_diagnostic_item = "axm_extern_free"]
+pub fn extern_free(var: PlaceArg, value: usize) {
+    let site = Arc::new(Site::get_site());
+    let var = NamedLocal::from_raw(var);
+    with_engine(|engine| engine.extern_free(var, value, site));
+}
+
+#[track_caller]
+#[rustc_diagnostic_item = "axm_fresh_ptr_ptr"]
+pub fn fresh_ptr_ptr(dst: PlaceArg, addr: usize, inner_value: usize) {
+    let site = Arc::new(Site::get_site());
+    let dst = NamedLocal::from_raw(dst);
+    with_engine(|engine| engine.fresh_ptr_ptr(dst, addr, inner_value, site));
+}
+
+#[track_caller]
+#[rustc_diagnostic_item = "axm_mem_copy"]
+pub fn mem_copy(dst: usize, src: usize, n: usize) {
+    let site = Arc::new(Site::get_site());
+    with_engine(|engine| engine.mem_copy(dst, src, n, site));
+}
+
 #[rustc_diagnostic_item = "axm_call_begin"]
 pub fn call_begin(nargs: usize, callee: usize) {
     with_engine(|engine| engine.call_begin(nargs, callee));

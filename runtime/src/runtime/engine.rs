@@ -482,4 +482,106 @@ impl Engine {
             self.derive(tag, Path::EMPTY, &dst.with_path(rel(p)), site.clone());
         }
     }
+
+    pub fn extern_access(&mut self, var: NamedLocal, value: usize, kind: usize, site: Arc<Site>) {
+        if value == 0 {
+            return;
+        }
+        match kind {
+            0 => self.read(var, site),
+            1 => self.write(var, site),
+            _ => {
+                if let Some(tag) = self.frames.current().shadow.get(var.slot()) {
+                    self.access(tag, &site, ActionKind::Read);
+                }
+            }
+        }
+    }
+
+    pub fn extern_free(&mut self, var: NamedLocal, value: usize, site: Arc<Site>) {
+        if value == 0 {
+            return;
+        }
+        let Some(tag) = self.frames.current().shadow.get(var.slot()) else {
+            return;
+        };
+        let Some(root) = self.tags.get(&tag).map(|t| t.root) else {
+            return;
+        };
+        if !self.access(tag, &site, ActionKind::Write) {
+            return;
+        }
+
+        let by = Metadata { name: "free", site: site.clone() };
+        let victims: Vec<TagId> = self
+            .valid_by_root
+            .remove(&root)
+            .map(|set| set.into_iter().collect())
+            .unwrap_or_default();
+        for id in victims {
+            if let Some(tag) = self.tags.get_mut(&id) {
+                tag.invalidate(by.clone(), site.clone());
+            }
+        }
+    }
+
+    pub fn fresh_ptr(&mut self, dst: NamedLocal, site: Arc<Site>) {
+        if let Some(&root) = self.frames.top().roots.get(&dst.local) {
+            self.write_tag(root, dst.path, &site);
+        }
+        self.frames.top().untrack_range(
+            dst.local,
+            dst.path,
+            Origin { reason: Reason::Assign, location: site.location },
+        );
+        let id = self.fresh_root(dst.metadata(site), true);
+        self.escape(id);
+        self.frames.top().track(dst.slot(), id);
+    }
+
+    pub fn fresh_ptr_ptr(&mut self, dst: NamedLocal, addr: usize, inner_value: usize, site: Arc<Site>) {
+        let metadata = dst.metadata(site.clone());
+        self.fresh_ptr(dst, site);
+        let inner = self.fresh_root(metadata, true);
+        self.escape(inner);
+        self.heap.insert(addr, HeapEntry { tag: inner, value: inner_value });
+    }
+
+    pub fn foreign_ret(&mut self, dst: NamedLocal, site: Arc<Site>) {
+        self.assign_untracked(dst, site, Reason::ForeignCall);
+    }
+
+    pub fn mem_copy(&mut self, dst: usize, src: usize, n: usize, _site: Arc<Site>) {
+        if n == 0 || dst == src {
+            return;
+        }
+        let moved: Vec<(usize, HeapEntry)> =
+            self.heap.range(src..src.saturating_add(n)).map(|(a, e)| (a - src, *e)).collect();
+        let stale: Vec<usize> = self.heap.range(dst..dst.saturating_add(n)).map(|(a, _)| *a).collect();
+        for addr in stale {
+            self.heap.remove(&addr);
+        }
+        for (off, entry) in moved {
+            self.heap.insert(dst + off, entry);
+        }
+    }
+
+    fn heap_lookup(&self, addr: usize, value: usize) -> Option<TagId> {
+        let entry = self.heap.get(&addr)?;
+        (entry.value == value && self.tags.contains_key(&entry.tag)).then_some(entry.tag)
+    }
+
+    fn escape(&mut self, tag: TagId) {
+        let mut cur = Some(tag);
+        while let Some(id) = cur {
+            if self.frames.base().owned.contains(&id) {
+                break;
+            }
+            for frame in self.frames.iter_mut() {
+                frame.owned.remove(&id);
+            }
+            self.frames.base().owned.insert(id);
+            cur = self.tags.get(&id).and_then(|t| t.parent);
+        }
+    }
 }
