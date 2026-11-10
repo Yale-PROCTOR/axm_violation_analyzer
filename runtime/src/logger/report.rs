@@ -1,8 +1,9 @@
 use serde::Serialize;
 
-use crate::runtime::engine::Engine;
-
-use super::{RuntimeViolation, RuntimeSite, RuntimeTag, RuntimeMetadata, RuntimeActionKind};
+use super::{
+    RuntimeActionKind, RuntimeLostLineage, RuntimeMetadata, RuntimeReason, RuntimeSite,
+    RuntimeViolation,
+};
 
 #[derive(Serialize)]
 pub(super) struct Violation {
@@ -14,11 +15,9 @@ pub(super) struct Violation {
 }
 
 impl Violation {
-    pub(super) fn from_violation(engine: &Engine, violation: &RuntimeViolation) -> Self {
-        let tag = engine.get_tag(violation.tag_id).unwrap();
-
+    pub(super) fn from_violation(violation: &RuntimeViolation) -> Self {
         Self {
-            tag: Tag::from(tag),
+            tag: Tag::from_metadata(&violation.tag),
             access: ActionKind::from(&violation.access),
             site: Site::from(&*violation.site),
             by_tag: Tag::from_metadata(&violation.by_metadata),
@@ -90,10 +89,53 @@ impl Tag {
     }
 }
 
-impl From<&RuntimeTag> for Tag {
-    fn from(tag: &RuntimeTag) -> Self {
+#[derive(Serialize)]
+pub(super) struct LostLineage {
+    reason: Reason,
+    name: String,
+    site: Location,
+    first_use: Site,
+}
+
+#[derive(Serialize)]
+enum Reason {
+    Load,
+    Assign,
+    ForeignCall,
+    UninstrumentedCall,
+    IndirectCall,
+    Param,
+    Unknown,
+}
+
+#[derive(Serialize)]
+struct Location {
+    file: String,
+    line: u32,
+    column: u32,
+}
+
+impl LostLineage {
+    pub(super) fn from_lost_lineage(lost: &RuntimeLostLineage) -> Self {
+        let location = lost.origin.location;
         Self {
-            metadata: Metadata::from(&tag.metadata),
+            reason: match lost.origin.reason {
+                RuntimeReason::Load => Reason::Load,
+                RuntimeReason::Assign => Reason::Assign,
+                RuntimeReason::ForeignCall => Reason::ForeignCall,
+                RuntimeReason::UninstrumentedCall => Reason::UninstrumentedCall,
+                RuntimeReason::IndirectCall => Reason::IndirectCall,
+                RuntimeReason::Param => Reason::Param,
+                // Never reported by the engine.
+                RuntimeReason::ExternParam | RuntimeReason::Unknown => Reason::Unknown,
+            },
+            name: lost.name.to_string(),
+            site: Location {
+                file: location.file().to_string(),
+                line: location.line(),
+                column: location.column(),
+            },
+            first_use: Site::from(&*lost.first_use),
         }
     }
 }

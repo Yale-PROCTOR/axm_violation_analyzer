@@ -1,4 +1,5 @@
 use super::local::{Metadata, Site};
+use super::path::Path;
 use std::sync::Arc;
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
@@ -16,6 +17,9 @@ pub struct Tag {
     pub(super) root: TagId,
     pub(super) parent: Option<TagId>,
     pub(super) invby: Option<(Metadata, Arc<Site>)>,
+    pub(super) path: Path,
+    pub(super) written: bool,
+    pub(super) foreign_read: Option<(Metadata, Arc<Site>)>,
     pub metadata: Metadata,
 }
 

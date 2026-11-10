@@ -7,12 +7,21 @@ use rustc_middle::mir::{
 pub(super) struct NamedLocal {
     pub name: String,
     pub local: Local,
+    pub slot: u64,
+    pub deref: u64,
 }
 
 impl<'tcx> NamedLocal {
     const VAR_NOT_FOUND: &'static str = "<temp>";
 
-    pub(super) fn new(tcx: TyCtxt<'tcx>, body: &Body<'tcx>, local: Local, func: &mut Option<&Operand<'tcx>>) -> Self {
+    pub(super) fn new(
+        tcx: TyCtxt<'tcx>,
+        body: &Body<'tcx>,
+        local: Local,
+        slot: u64,
+        deref: u64,
+        func: &mut Option<&Operand<'tcx>>,
+    ) -> Self {
         let name = 
             if let Some(operand) = func.take() {
                 Self::callee_arg_name(tcx, body, local, operand)
@@ -20,7 +29,7 @@ impl<'tcx> NamedLocal {
                 Self::local_name(body, local)
             }.unwrap_or(Self::VAR_NOT_FOUND.into());
 
-        Self { name, local }
+        Self { name, local, slot, deref }
     }
 
     fn local_name(body: &Body<'tcx>, local: Local) -> Option<String> {

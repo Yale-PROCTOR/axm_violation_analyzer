@@ -1,27 +1,25 @@
 
 use std::env;
 use std::fs::OpenOptions;
+use std::path::Path;
 use std::io::{self, BufWriter, Write};
 use std::sync::LazyLock;
 use serde::Serialize;
 
-use crate::runtime::engine::Engine;
+use super::report::{LostLineage, Violation};
+use super::{RuntimeLostLineage, RuntimeViolation};
 
-use super::report::Violation;
-use super::RuntimeViolation;
+pub struct Logger;
 
-pub struct Logger<'a> {
-    engine: &'a Engine,
-}
-
-impl<'a> Logger<'a> {
-    pub fn new(engine: &'a Engine) -> Self {
-        Self { engine }
+impl Logger {
+    pub fn log_violation(violation: &RuntimeViolation) {
+        let report = Violation::from_violation(violation);
+        let _ = write_jsonl(LOG_FILE.as_str(), &report);
     }
 
-    pub fn log_violation(&self, violation: &RuntimeViolation) {
-        let report = Violation::from_violation(self.engine, violation);
-        let _ = write_log(&report);
+    pub fn log_lost_lineage(lost: &RuntimeLostLineage) {
+        let report = LostLineage::from_lost_lineage(lost);
+        let _ = write_jsonl(LINEAGE_FILE.as_str(), &report);
     }
 }
 
@@ -33,11 +31,20 @@ static LOG_FILE: LazyLock<String> = LazyLock::new(|| {
     env::var("ANALYZER_LOG_FILE").unwrap_or_else(|_| "AXM_ANALYSIS.jsonl".into())
 });
 
-pub(super) fn write_log<T: Serialize>(value: &T) -> io::Result<()> {
+static LINEAGE_FILE: LazyLock<String> = LazyLock::new(|| {
+    env::var("ANALYZER_LINEAGE_FILE").unwrap_or_else(|_| {
+        Path::new(LOG_FILE.as_str())
+            .with_file_name("AXM_LINEAGE.jsonl")
+            .to_string_lossy()
+            .into_owned()
+    })
+});
+
+fn write_jsonl<T: Serialize>(path: &str, value: &T) -> io::Result<()> {
     let file = OpenOptions::new()
         .create(true)
         .append(true)
-        .open(LOG_FILE.as_str())?;
+        .open(path)?;
 
     let mut writer = BufWriter::new(file);
     serde_json::to_writer(&mut writer, value)?;
