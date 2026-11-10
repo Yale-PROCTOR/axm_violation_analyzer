@@ -7,7 +7,7 @@ use std::sync::{Mutex, LazyLock, Arc};
 
 mod runtime;
 use runtime::engine::Engine;
-use runtime::local::{NamedLocal, Local, Site};
+use runtime::local::{NamedLocal, Site};
 
 mod logger;
 use logger::Logger;
@@ -15,21 +15,19 @@ use logger::Logger;
 static ENGINE: LazyLock<Mutex<Engine>> =
     LazyLock::new(|| Mutex::new(Engine::new()));
 
+type PlaceArg = (u32, u64, u64, &'static str);
+
 macro_rules! define_hook {
     ($name:ident; $( $var:ident ),+ $(,)?) => {
         #[track_caller]
         #[rustc_diagnostic_item = concat!("axm_", stringify!($name))]
         pub fn $name(
-            $( $var: (u32, &'static str) ),+
+            $( $var: PlaceArg ),+
         ) {
             let site = $crate::runtime::local::Site::get_site();
 
             $(
-                let (local, name) = $var;
-                let $var = $crate::runtime::local::NamedLocal {
-                    name,
-                    local: $crate::runtime::local::Local::new(local),
-                };
+                let $var = NamedLocal::from_raw($var);
             )+
 
             $crate::with_engine(|engine| engine.$name($( $var, )+ ::std::sync::Arc::new(site)));
@@ -39,6 +37,10 @@ macro_rules! define_hook {
 
 define_hook!(addr_of; dst, loc);
 define_hook!(ptr_copy; dst, src);
+define_hook!(leaf_copy; dst, src);
+define_hook!(slot_copy; dst, src);
+define_hook!(fresh_ptr; dst);
+define_hook!(foreign_ret; dst);
 define_hook!(read; var);
 define_hook!(write; var);
 define_hook!(direct_write; loc);
@@ -52,13 +54,9 @@ pub fn call_begin(nargs: usize, callee: usize) {
 
 #[track_caller]
 #[rustc_diagnostic_item = "axm_call_ret"]
-pub fn call_ret(dst: (u32, &'static str)) {
-    let name = dst.1;
-    let local = Local::new(dst.0);
-
+pub fn call_ret(dst: PlaceArg) {
     let site = Arc::new(Site::get_site());
-    
-    let named = NamedLocal { name, local };
+    let named = NamedLocal::from_raw(dst);
 
     with_engine(|engine| engine.call_ret(named, site));
 }

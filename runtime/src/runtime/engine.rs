@@ -1,7 +1,8 @@
+use super::frames::{CalleeKind, Frame, Frames};
+use super::local::{Local, Metadata, NamedLocal, Site, Slot};
+use super::path::Path;
 use super::tag::{Tag, TagId};
-use super::local::{NamedLocal, Site, Local};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
-use super::frames::{CalleeKind, Frames, Frame};
 use std::collections::{HashMap, HashSet};
 use std::panic::Location;
 use std::sync::Arc;
@@ -49,6 +50,7 @@ impl Engine {
             self.valid_by_root.entry(tag.root).or_default().insert(tag_id);
         }
         self.tags.insert(tag_id, tag);
+        self.root_frame(on_top).owned.insert(tag_id);
         tag_id
     }
 
@@ -60,46 +62,48 @@ impl Engine {
         }
     }
 
-    fn root(&mut self, loc: NamedLocal, site: &Arc<Site>, lhs: bool) -> TagId {
+    fn fresh_root(&mut self, metadata: super::local::Metadata, on_top: bool) -> TagId {
+        self.register_tag(
+            Tag {
+                root: TagId::default(),
+                parent: None,
+                invby: None,
+                path: Path::EMPTY,
+                written: false,
+                foreign_read: None,
+                metadata,
+            },
+            true,
+            on_top,
+        )
+    }
+
+    fn root(&mut self, loc: &NamedLocal, site: &Arc<Site>, lhs: bool) -> TagId {
         if let Some(&id) = self.root_frame(lhs).roots.get(&loc.local) {
             return id;
         }
 
-        let metadata = loc.metadata(site.clone());
-
-        let tag_id = self.register_tag(Tag {
-            root: TagId::default(),
-            parent: None,
-            invby: None,
-            metadata,
-        }, true);
-
-        self.root_frame(lhs).roots.insert(loc.local, tag_id);
-
-        if lhs {
-            self.frames.top().bind();
-        }
-
-        tag_id
+        let id = self.fresh_root(loc.metadata(site.clone()), lhs);
+        self.root_frame(lhs).roots.insert(loc.local, id);
+        id
     }
 
-    fn derive(&mut self, src_id: TagId, dst: NamedLocal, site: Arc<Site>) {
-        let src = &self.tags[&src_id];
-        let root = src.root;
-        let invby = src.invby.clone();
-
+    fn derive(&mut self, src_id: TagId, extra: Path, dst: &NamedLocal, site: Arc<Site>) {
         let metadata = dst.metadata(site);
         
-        let derived_tag = self.register_tag(Tag {
-            root,
-            parent: Some(src_id),
-            invby,
-            metadata,
-        }, false);
+        let derived = match self.tags.get(&src_id) {
+            Some(src) => {
+                let (root, invby, path) = (src.root, src.invby.clone(), src.path.join(extra));
+                self.register_tag(
+                    Tag { root, parent: Some(src_id), invby, path, written: false, foreign_read: None, metadata },
+                    false,
+                    true,
+                )
+            }
+            None => self.fresh_root(metadata, true),
+        };
 
-        let frame = self.frames.top();
-        frame.track(dst.local, derived_tag);
-        frame.bind();
+        self.frames.top().track(dst.slot(), derived);
     }
 
     fn adopt(&mut self, callee: &mut Frame, ret: TagId) {
@@ -117,42 +121,61 @@ impl Engine {
     }
 
     fn lineage(&self, tag_id: TagId) -> HashSet<TagId> {
-        std::iter::successors(Some(tag_id), |id| self.tags[id].parent).collect()
+        std::iter::successors(Some(tag_id), |id| self.tags.get(id).and_then(|t| t.parent)).collect()
     }
 
     fn access(&mut self, tag_id: TagId, site: &Arc<Site>, action: ActionKind) -> bool {
-        let tag = &self.tags[&tag_id];
+        let Some(tag) = self.tags.get(&tag_id) else {
+            return true;
+        };
 
         if let Some((by_metadata, by_site)) = tag.invby.clone() {
-            self.violations.push(
-                Violation::new(tag.metadata.clone(), action, site.clone(), by_metadata, by_site)
-            );
+            self.violations.push(Violation::new(
+                tag.metadata.clone(),
+                action,
+                site.clone(),
+                by_metadata,
+                by_site,
+            ));
             return false;
         }
         true
     }
 
-    fn read_tag(&mut self, tag_id: TagId, site: &Arc<Site>) {
-        self.access(tag_id, site, ActionKind::Read);
+    fn read_tag(&mut self, tag_id: TagId, rel: Path, site: &Arc<Site>) {
+        if !self.access(tag_id, site, ActionKind::Read) {
+            return;
     }
 
-    fn write_tag(&mut self, tag_id: TagId, site: &Arc<Site>) {
-        if !self.access(tag_id, site, ActionKind::Write) {
+        let Some(tag) = self.tags.get(&tag_id) else {
             return;
-        }
-
-        let (root, metadata) = {
-            let tag = &self.tags[&tag_id];
-            (tag.root, tag.metadata.clone())
         };
+        let (root, metadata, accessed) = (tag.root, tag.metadata.clone(), tag.path.join(rel));
 
         let lineage = self.lineage(tag_id);
         let mut invalid_tags = Vec::new();
+        let mut to_mark = Vec::new();
 
         if let Some(valid) = self.valid_by_root.get_mut(&root) {
-            valid.retain(|id| lineage.contains(id) || {
-                invalid_tags.push(*id);
-                false
+            let tags = &self.tags;
+            valid.retain(|id| {
+                if lineage.contains(id) {
+                    return true;
+                }
+                match tags.get(id) {
+                    Some(t) if t.path.overlaps(accessed) => {
+                        if t.written {
+                            invalid_tags.push(*id);
+                            false
+                        } else {
+                            if t.foreign_read.is_none() {
+                                to_mark.push(*id);
+                            }
+                            true
+                        }
+                    }
+                    _ => true,
+                }
             });
         }
 
@@ -161,12 +184,69 @@ impl Engine {
                 other.invalidate(metadata.clone(), site.clone());
             }
         }
+        for id in to_mark {
+            if let Some(other) = self.tags.get_mut(&id) {
+                other.foreign_read = Some((metadata.clone(), site.clone()));
+            }
+        }
+    }
+
+    fn write_tag(&mut self, tag_id: TagId, rel: Path, site: &Arc<Site>) {
+        if !self.access(tag_id, site, ActionKind::Write) {
+            return;
+        }
+
+        if let Some((by_metadata, by_site)) =
+            self.tags.get_mut(&tag_id).and_then(|t| t.foreign_read.take())
+        {
+            if let Some(tag) = self.tags.get(&tag_id) {
+                self.violations.push(Violation::new(
+                    tag.metadata.clone(),
+                    ActionKind::Write,
+                    site.clone(),
+                    by_metadata,
+                    by_site,
+                ));
+            }
+        }
+
+        let Some(tag) = self.tags.get(&tag_id) else {
+            return;
+        };
+        let (root, metadata, written) = (tag.root, tag.metadata.clone(), tag.path.join(rel));
+
+        let lineage = self.lineage(tag_id);
+        let mut invalid_tags = Vec::new();
+
+        if let Some(valid) = self.valid_by_root.get_mut(&root) {
+            let tags = &self.tags;
+            valid.retain(|id| {
+                let keep = lineage.contains(id)
+                    || !tags.get(id).map_or(true, |t| t.path.overlaps(written));
+                if !keep {
+                invalid_tags.push(*id);
+                }
+                keep
+            });
+        }
+
+        for id in invalid_tags {
+            if let Some(other) = self.tags.get_mut(&id) {
+                other.invalidate(metadata.clone(), site.clone());
+            }
+        }
+
+        for id in lineage {
+            if let Some(t) = self.tags.get_mut(&id) {
+                t.written = true;
+            }
+        }
     }
 }
 
 impl Engine {
-    pub fn call_begin(&mut self, nargs: usize, callee: usize) {
-        self.frames.push(nargs, CalleeKind::from_code(callee));
+    pub fn call_begin(&mut self, _nargs: usize, callee: usize) {
+        self.frames.push(CalleeKind::from_code(callee));
     }
 
     pub fn fn_entry(&mut self, arg_count: usize, extern_abi: bool, location: &'static Location<'static>) {
@@ -181,8 +261,8 @@ impl Engine {
         let frame = self.frames.top();
         for index in 1..=arg_count {
             let param = Local::new(index as u32);
-            if !frame.shadow.contains_key(&param) && !frame.origins.contains_key(&param) {
-                frame.untrack(param, Origin { reason, location });
+            if !frame.has_local(param) {
+                frame.untrack_range(param, Path::EMPTY, Origin { reason, location });
             }
         }
     }
@@ -198,20 +278,30 @@ impl Engine {
         let mut callee = self.frames.pop();
         let ret_local = Local::new(0);
 
-        let ret = callee.shadow.get(&ret_local).copied();
+        if let Some(rel) = dst.deref {
+            let tag = self.get_or_create_ptr_tag(&dst, &site);
+            self.write_tag(tag, rel, &site);
+            self.free_frame(callee);
+            return;
+        }
 
-        match ret {
-            Some(ret) => {
-                self.adopt(&mut callee, ret);
-                self.derive(ret, dst, site);
-            }
-            _ => {
-                let origin = callee.origins.get(&ret_local).copied().unwrap_or(Origin {
+        let leaves = callee.shadow.entries(ret_local);
+        let origin = callee
+            .origins
+            .nearest(Slot { local: ret_local, path: Path::EMPTY })
+            .unwrap_or(Origin {
                     reason: callee.callee.untracked_return(),
                     location: site.location,
                 });
-                self.frames.top().untrack(dst.local, origin);
+
+        if let Some(&root) = self.frames.top().roots.get(&dst.local) {
+            self.write_tag(root, dst.path, &site);
             }
+        self.frames.top().untrack_range(dst.local, dst.path, origin);
+
+        for (leaf, tag) in leaves {
+            self.adopt(&mut callee, tag);
+            self.derive(tag, Path::EMPTY, &dst.with_path(dst.path.join(leaf)), site.clone());
         }
 
         self.free_frame(callee);
@@ -227,6 +317,9 @@ impl Engine {
             if let Some(tag) = self.tags.remove(&id) {
                 if let Some(valid) = self.valid_by_root.get_mut(&tag.root) {
                     valid.remove(&id);
+                    if valid.is_empty() {
+                        self.valid_by_root.remove(&tag.root);
+                    }
                 }
             }
         }
@@ -235,29 +328,20 @@ impl Engine {
 
 impl Engine {
     fn get_or_create_ptr_tag(&mut self, var: &NamedLocal, site: &Arc<Site>) -> TagId {
+        let slot = var.slot();
         let frame = self.frames.current();
-        if let Some(&id) = frame.shadow.get(&var.local) {
+        if let Some(id) = frame.shadow.get(slot) {
             return id;
         }
 
-        let origin = frame.origins.get(&var.local).copied().unwrap_or(Origin {
+        let origin = frame.origins.nearest(slot).unwrap_or(Origin {
             reason: Reason::Unknown,
             location: site.location,
         });
         self.report_lost_lineage(var.name, origin, site);
 
-        let metadata = var.metadata(site.clone());
-        let tag_id = self.register_tag(
-            Tag {
-                root: TagId::default(),
-                parent: None,
-                invby: None,
-                metadata,
-            },
-            true,
-        );
-
-        self.frames.current().track(var.local, tag_id);
+        let tag_id = self.fresh_root(var.metadata(site.clone()), false);
+        self.frames.current().track(slot, tag_id);
         tag_id
     }
 
@@ -271,29 +355,55 @@ impl Engine {
     }
 
     fn assign_untracked(&mut self, loc: NamedLocal, site: Arc<Site>, reason: Reason) {
-        let root_id = self.root(loc, &site, true);
-        self.write_tag(root_id, &site);
-        self.frames.top().untrack(loc.local, Origin { reason, location: site.location });
+        if let Some(&root) = self.frames.top().roots.get(&loc.local) {
+            self.write_tag(root, loc.path, &site);
+        }
+        self.frames
+            .top()
+            .untrack_range(loc.local, loc.path, Origin { reason, location: site.location });
     }
 
     pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
-        let root_id = self.root(loc, &site, false);
-        self.derive(root_id, dst, site);
+        match loc.deref {
+            None => {
+                let root_id = self.root(&loc, &site, false);
+                self.derive(root_id, loc.path, &dst, site);
+            }
+            Some(rel) => {
+                let src_tag = self.get_or_create_ptr_tag(&loc, &site);
+                self.derive(src_tag, rel, &dst, site);
+            }
+        }
     }
 
     pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
         let src_tag = self.get_or_create_ptr_tag(&src, &site);
-        self.derive(src_tag, dst, site);
+        self.derive(src_tag, src.deref.unwrap_or(Path::EMPTY), &dst, site);
+    }
+
+    pub fn leaf_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
+        let slot = src.slot();
+        let frame = self.frames.current();
+        match frame.shadow.get(slot) {
+            Some(tag) => self.derive(tag, Path::EMPTY, &dst, site),
+            None => {
+                let origin = frame.origins.nearest(slot).unwrap_or(Origin {
+                    reason: Reason::Unknown,
+                    location: site.location,
+                });
+                self.frames.top().untrack_range(dst.local, dst.path, origin);
+            }
+        }
     }
 
     pub fn read(&mut self, var: NamedLocal, site: Arc<Site>) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
-        self.read_tag(tag_id, &site);
+        self.read_tag(tag_id, var.deref.unwrap_or(Path::EMPTY), &site);
     }
 
     pub fn write(&mut self, var: NamedLocal, site: Arc<Site>) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
-        self.write_tag(tag_id, &site);
+        self.write_tag(tag_id, var.deref.unwrap_or(Path::EMPTY), &site);
     }
 
     pub fn direct_write(&mut self, loc: NamedLocal, site: Arc<Site>) {
