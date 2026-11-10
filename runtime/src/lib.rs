@@ -47,6 +47,29 @@ define_hook!(direct_write; loc);
 define_hook!(load; dst);
 
 
+#[track_caller]
+#[rustc_diagnostic_item = "axm_store_ptr"]
+pub fn store_ptr(addr: usize, value: usize, src: PlaceArg) {
+    let site = Arc::new(Site::get_site());
+    let src = NamedLocal::from_raw(src);
+    with_engine(|engine| engine.store_ptr(addr, value, src, site));
+}
+
+#[track_caller]
+#[rustc_diagnostic_item = "axm_load_ptr"]
+pub fn load_ptr(dst: PlaceArg, addr: usize, value: usize) {
+    let site = Arc::new(Site::get_site());
+    let dst = NamedLocal::from_raw(dst);
+    with_engine(|engine| engine.load_ptr(dst, addr, value, site));
+}
+
+#[track_caller]
+#[rustc_diagnostic_item = "axm_heap_copy"]
+pub fn heap_copy(dst_addr: usize, src_addr: usize, value: usize) {
+    let site = Arc::new(Site::get_site());
+    with_engine(|engine| engine.heap_copy(dst_addr, src_addr, value, site));
+}
+
 #[rustc_diagnostic_item = "axm_call_begin"]
 pub fn call_begin(nargs: usize, callee: usize) {
     with_engine(|engine| engine.call_begin(nargs, callee));

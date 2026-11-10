@@ -3,9 +3,15 @@ use super::local::{Local, Metadata, NamedLocal, Site, Slot};
 use super::path::Path;
 use super::tag::{Tag, TagId};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::panic::Location;
 use std::sync::Arc;
+
+#[derive(Clone, Copy)]
+struct HeapEntry {
+    tag: TagId,
+    value: usize,
+}
 
 pub struct Engine {
     next_tag_id: TagId,
@@ -15,6 +21,7 @@ pub struct Engine {
     violations: Vec<Violation>,
     lost_lineage: Vec<LostLineage>,
     reported: HashSet<(Reason, &'static Location<'static>)>,
+    heap: BTreeMap<usize, HeapEntry>,
 }
 
 impl Engine {
@@ -27,6 +34,7 @@ impl Engine {
             violations: Vec::new(),
             lost_lineage: Vec::new(),
             reported: HashSet::new(),
+            heap: BTreeMap::new(),
         }
     }
 
@@ -37,10 +45,14 @@ impl Engine {
     pub fn take_lost_lineage(&mut self) -> Vec<LostLineage> {
         std::mem::take(&mut self.lost_lineage)
     }
+
+    pub fn live_tags(&self) -> usize {
+        self.tags.len()
+    }
 }
 
 impl Engine {
-    fn register_tag(&mut self, mut tag: Tag, set_root: bool) -> TagId {
+    fn register_tag(&mut self, mut tag: Tag, set_root: bool, on_top: bool) -> TagId {
         let tag_id = self.next_tag_id.next();
         
         if set_root { 
@@ -296,7 +308,7 @@ impl Engine {
 
         if let Some(&root) = self.frames.top().roots.get(&dst.local) {
             self.write_tag(root, dst.path, &site);
-            }
+        }
         self.frames.top().untrack_range(dst.local, dst.path, origin);
 
         for (leaf, tag) in leaves {
@@ -412,5 +424,62 @@ impl Engine {
 
     pub fn load(&mut self, dst: NamedLocal, site: Arc<Site>) {
         self.assign_untracked(dst, site, Reason::Load);
+    }
+
+    pub fn load_ptr(&mut self, dst: NamedLocal, addr: usize, value: usize, site: Arc<Site>) {
+        match self.heap_lookup(addr, value) {
+            Some(tag) => self.derive(tag, Path::EMPTY, &dst, site),
+            None => self.assign_untracked(dst, site, Reason::Load),
+        }
+    }
+
+    pub fn store_ptr(&mut self, addr: usize, value: usize, src: NamedLocal, _site: Arc<Site>) {
+        let tag = self.frames.current().shadow.get(src.slot());
+        match tag {
+            Some(tag) if self.tags.contains_key(&tag) => {
+                self.escape(tag);
+                self.heap.insert(addr, HeapEntry { tag, value });
+            }
+            _ => {
+                self.heap.remove(&addr);
+            }
+        }
+    }
+
+    pub fn heap_copy(&mut self, dst_addr: usize, src_addr: usize, value: usize, _site: Arc<Site>) {
+        match self.heap_lookup(src_addr, value) {
+            Some(tag) => {
+                self.heap.insert(dst_addr, HeapEntry { tag, value });
+            }
+            None => {
+                self.heap.remove(&dst_addr);
+            }
+        }
+    }
+
+    pub fn slot_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
+        let (tracked, origins, fallback) = {
+            let frame = self.frames.current();
+            let below = |p: &Path| src.path.is_prefix_of(*p);
+            (
+                frame.shadow.entries(src.local).into_iter().filter(|(p, _)| below(p)).collect::<Vec<_>>(),
+                frame.origins.entries(src.local).into_iter().filter(|(p, _)| below(p)).collect::<Vec<_>>(),
+                frame.origins.nearest(src.slot()),
+            )
+        };
+
+        let rel = |p: Path| dst.path.join(p.suffix_after(src.path));
+        if tracked.is_empty() && origins.is_empty() {
+            if let Some(origin) = fallback {
+                self.frames.top().untrack_range(dst.local, dst.path, origin);
+            }
+            return;
+        }
+        for (p, origin) in origins {
+            self.frames.top().origins.insert(Slot { local: dst.local, path: rel(p) }, origin);
+        }
+        for (p, tag) in tracked {
+            self.derive(tag, Path::EMPTY, &dst.with_path(rel(p)), site.clone());
+        }
     }
 }
