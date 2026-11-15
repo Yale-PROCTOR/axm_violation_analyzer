@@ -1,4 +1,3 @@
-
 use std::env;
 use std::fs::OpenOptions;
 use std::path::Path;
@@ -31,6 +30,8 @@ static LOG_FILE: LazyLock<String> = LazyLock::new(|| {
     env::var("ANALYZER_LOG_FILE").unwrap_or_else(|_| "AXM_ANALYSIS.jsonl".into())
 });
 
+/// Lineage diagnostics go to their own file, so the violation log keeps a
+/// single record shape. Defaults to `AXM_LINEAGE.jsonl` next to the log.
 static LINEAGE_FILE: LazyLock<String> = LazyLock::new(|| {
     env::var("ANALYZER_LINEAGE_FILE").unwrap_or_else(|_| {
         Path::new(LOG_FILE.as_str())

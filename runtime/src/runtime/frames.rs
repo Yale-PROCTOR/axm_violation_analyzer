@@ -1,9 +1,11 @@
+use super::hash::{FastMap, FastSet};
 use super::local::{Local, Slot};
 use super::path::Path;
 use super::tag::TagId;
 use super::violation::{Origin, Reason};
-use std::collections::{HashMap, HashSet};
 
+/// What a call site calls (the `callee` argument of `call_begin`). Must
+/// match the encoding in the instrumenter's rewriter.
 #[derive(Clone, Copy)]
 pub(super) enum CalleeKind {
     Instrumented,
@@ -22,6 +24,8 @@ impl CalleeKind {
         }
     }
 
+    /// Why a value returned by this callee without a tag has none, when the
+    /// callee did not record it itself.
     pub(super) fn untracked_return(self) -> Reason {
         match self {
             Self::Instrumented => Reason::Unknown,
@@ -34,12 +38,12 @@ impl CalleeKind {
 
 // Per-local, path-indexed map
 pub(super) struct PerLocal<T: Copy> {
-    map: HashMap<Local, Vec<(Path, T)>>,
+    map: FastMap<Local, Vec<(Path, T)>>,
 }
 
 impl<T: Copy> PerLocal<T> {
     fn new() -> Self {
-        Self { map: HashMap::new() }
+        Self { map: FastMap::default() }
     }
 
     pub(super) fn get(&self, slot: Slot) -> Option<T> {
@@ -97,21 +101,31 @@ impl<T: Copy> PerLocal<T> {
 }
 
 pub(super) struct Frame {
+    /// Unique among the frames of a run: tells a frame from a later one at
+    /// the same depth.
+    pub id: u64,
     pub shadow: PerLocal<TagId>,
-    pub roots: HashMap<Local, TagId>,
-    pub owned: HashSet<TagId>,
+    pub roots: FastMap<Local, TagId>,
+    pub owned: FastSet<TagId>,
+    /// Why each slot without a `shadow` tag has none.
     pub origins: PerLocal<Origin>,
+    /// Callee of the call that pushed this frame.
     pub callee: CalleeKind,
+    /// Pushed by an instrumented caller's `call_begin`, not yet claimed by
+    /// the callee's `fn_entry`.
     pub pending: bool,
+    /// Pushed by `fn_entry` because the caller was not instrumented; popped
+    /// by the matching `fn_exit`.
     pub foreign: bool,
 }
 
 impl Frame {
-    fn new(callee: CalleeKind, pending: bool, foreign: bool) -> Self {
+    fn new(id: u64, callee: CalleeKind, pending: bool, foreign: bool) -> Self {
         Self {
+            id,
             shadow: PerLocal::new(),
-            roots: HashMap::new(),
-            owned: HashSet::new(),
+            roots: FastMap::default(),
+            owned: FastSet::default(),
             origins: PerLocal::new(),
             callee,
             pending,
@@ -135,42 +149,57 @@ impl Frame {
     }
 }
 
-pub(super) struct Frames(Vec<Frame>);
+pub(super) struct Frames {
+    frames: Vec<Frame>,
+    next_id: u64,
+}
 
 impl Frames {
     pub(super) fn new() -> Self {
-        Self(vec![Frame::new(CalleeKind::Instrumented, false, false)])
+        Self { frames: vec![Frame::new(0, CalleeKind::Instrumented, false, false)], next_id: 1 }
     }
 
+    fn next_id(&mut self) -> u64 {
+        let id = self.next_id;
+        self.next_id += 1;
+        id
+    }
+
+    /// Frame for a call emitted by instrumented code (`call_begin`).
     pub(super) fn push(&mut self, callee: CalleeKind) {
-        self.0.push(Frame::new(callee, true, false));
+        let id = self.next_id();
+        self.frames.push(Frame::new(id, callee, true, false));
     }
 
+    /// Frame for an instrumented function entered from uninstrumented code.
     pub(super) fn push_foreign(&mut self) {
-        self.0.push(Frame::new(CalleeKind::Indirect, false, true));
+        let id = self.next_id();
+        self.frames.push(Frame::new(id, CalleeKind::Indirect, false, true));
     }
 
     pub(super) fn base(&mut self) -> &mut Frame {
-        &mut self.0[0]
+        &mut self.frames[0]
     }
 
     pub(super) fn iter_mut(&mut self) -> std::slice::IterMut<'_, Frame> {
-        self.0.iter_mut()
+        self.frames.iter_mut()
     }
 
     pub(super) fn pop(&mut self) -> Frame {
-        self.0.pop().unwrap()
+        self.frames.pop().unwrap()
     }
 
     pub(super) fn top(&mut self) -> &mut Frame {
-        self.0.last_mut().unwrap()
+        self.frames.last_mut().unwrap()
     }
 
+    /// The frame whose locals the running hook reads: the caller's while the
+    /// callee's frame is still pending (its arguments are being bound).
     pub(super) fn current(&mut self) -> &mut Frame {
-        let n = self.0.len();
+        let n = self.frames.len();
 
-        if n >= 2 && self.0[n - 1].pending {
-            &mut self.0[n - 2]
+        if n >= 2 && self.frames[n - 1].pending {
+            &mut self.frames[n - 2]
         } else {
             self.top()
         }

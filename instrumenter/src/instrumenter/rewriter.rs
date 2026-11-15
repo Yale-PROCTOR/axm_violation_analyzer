@@ -1,24 +1,34 @@
-use super::hook_sites::{HookSites, HookSite, ArgsKind, HookArg, Pos};
+use super::hook_sites::{HookSites, HookSite, ArgsKind, HookArg, Pos, RangeArg};
 use super::named_local::NamedLocal;
 use super::extern_model::{self, Effect};
 use super::extern_rewriter::{intrinsic_effect, instrument_def, IntrinsicEffect};
 use super::path::{PathBuilder, NO_DEREF};
 use rustc_abi::{ExternAbi, FieldIdx, VariantIdx};
 use rustc_hir::def::DefKind;
+use rustc_index::bit_set::DenseBitSet;
 use rustc_index::IndexVec;
 use rustc_middle::mir::{
     AggregateKind, BasicBlockData, Body, CastKind, Operand, Rvalue, Statement, StatementKind, ProjectionElem,
-    Place, PlaceElem, Terminator, TerminatorKind, Local, START_BLOCK,
+    Place, PlaceElem, Terminator, TerminatorKind, Local, RETURN_PLACE, START_BLOCK,
 };
 use std::collections::HashSet;
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::def_id::DefId;
 use rustc_span::{Span, Symbol};
 
+/// What a call site calls, passed to `axm_call_begin` so the runtime can
+/// tell why a returned pointer has no lineage. Must match `CalleeKind` in
+/// the runtime.
 mod callee {
+    /// A function whose MIR is rewritten (local, or in the extern whitelist).
     pub const INSTRUMENTED: usize = 0;
+    /// A foreign (C) function.
     pub const FOREIGN: usize = 1;
+    /// A Rust function whose MIR is not rewritten (outside the extern
+    /// whitelist, or a compiler shim or intrinsic).
     pub const UNINSTRUMENTED: usize = 2;
+    /// Not known statically: function pointer, trait object, or a trait
+    /// method of a generic type.
     pub const INDIRECT: usize = 3;
 }
 
@@ -113,6 +123,7 @@ pub struct OffsetRewriter<'tcx, 'a> {
     mem_copy: DefId,
     address_taken: HashSet<Local>,
     load: DefId,
+    from_int: DefId,
     read: DefId,
     write: DefId,
     direct_write: DefId,
@@ -148,6 +159,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             mem_copy: resolve("axm_mem_copy"),
             address_taken,
             load: resolve("axm_load"),
+            from_int: resolve("axm_from_int"),
             read: resolve("axm_read"),
             write: resolve("axm_write"),
             direct_write: resolve("axm_direct_write"),
@@ -189,6 +201,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             }
         }
 
+        self.drop_unobservable_assignments(&mut sites);
         sites
     }
     
@@ -233,6 +246,44 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         taken
     }
 
+    /// Drops the `direct_write` and `load` hooks of assignments to a local
+    /// that no other hook of the body refers to: one never borrowed, never
+    /// used as or converted to a pointer, never a call's destination. Such a
+    /// local never gets a root or a tag, so the write through its root that
+    /// these hooks perform invalidates nothing, and the origin they record
+    /// is only read when the local is used as a pointer. Most assignments
+    /// are of such locals, and their hooks dominated the run time
+    /// (discipline_repair issue_4, 4.6).
+    ///
+    /// Kept: the hooks binding a call's arguments (the callee's parameters,
+    /// whose origin `fn_entry` reads), pointer-typed locals, and the return
+    /// place, whose origin a caller's `call_ret` reads.
+    fn drop_unobservable_assignments(&self, sites: &mut HookSites<'tcx>) {
+        let is_assignment = |site: &HookSite| {
+            site.hook_fn() == self.direct_write || site.hook_fn() == self.load
+        };
+
+        let mut observed = DenseBitSet::new_empty(self.body.local_decls.len() + *sites.num_reserved());
+        for site in sites.iter().filter(|site| !is_assignment(site)) {
+            for local in site.body_locals() {
+                observed.insert(local);
+            }
+        }
+
+        sites.retain(|site| {
+            if !is_assignment(site) || site.binds_arg() {
+                return true;
+            }
+            let Some(local) = site.body_locals().next() else { return true };
+            local == RETURN_PLACE
+                || observed.contains(local)
+                || Self::is_ptr_like(self.body.local_decls[local].ty)
+        });
+    }
+
+    /// `fn_entry` must run exactly once per call, so the start block must not
+    /// be the target of any edge (e.g. a loop back-edge). If it is, move its
+    /// contents to a new block and make the start block a plain `goto`.
     fn isolate_start_block(body: &mut Body<'tcx>) {
         if body.basic_blocks.predecessors()[START_BLOCK].is_empty() {
             return;
@@ -385,7 +436,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         let dst = self.place_key(destination);
         sites.set_pos(Pos::PostCall);
         if dst.deref.is_some() {
-            sites.push(self.hooksite_place(self.write, &[&dst], None, span));
+            sites.push(self.hooksite_place(self.write, &[&dst], None, span).with_range(RangeArg::Place(dst.place)));
             return;
         }
         let ret = effects
@@ -567,7 +618,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
 
         // *p = x, (*p).f = x
         if dst.deref.is_some() {
-            sites.push(self.hooksite_place(self.write, &[dst], None, span));
+            sites.push(self.hooksite_place(self.write, &[dst], None, span).with_range(RangeArg::Place(dst.place)));
             self.memory_store(dst, rvalue, span, sites);
             return;
         }
@@ -588,13 +639,24 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             // p = &x, p = &mut x, p = &raw const x, p = &(*q).f
             Rvalue::RawPtr(_, referent) | Rvalue::Ref(_, _, referent) => {
                 let src = self.place_key(referent);
-                sites.push(self.hooksite_place(self.addr_of, &[dst, &src], func, span));
+                sites.push(
+                    self.hooksite_place(self.addr_of, &[dst, &src], func, span)
+                        .with_range(self.extent_range(referent)),
+                );
             }
 
             // x = y, p = q, p = s.f, t = s (struct), tmp = CopyForDeref(s.f)
             Rvalue::Use(Operand::Copy(src) | Operand::Move(src)) | Rvalue::CopyForDeref(src) => {
                 let src = self.place_key(src);
                 self.copy_into(dst, &src, func, span, sites);
+            }
+
+            // p = a as *mut T, p = transmute(a): a pointer made from an
+            // integer, whose origin the analysis cannot know.
+            Rvalue::Cast(_, Operand::Copy(src) | Operand::Move(src), ty)
+                if Self::is_ptr_like(*ty) && src.ty(&self.body.local_decls, self.tcx).ty.is_integral() =>
+            {
+                sites.push(self.hooksite_place(self.from_int, &[dst], func, span));
             }
 
             // p = q as *mut T
@@ -640,7 +702,10 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             {
                 let local = self.alloc_reserved_local(sites);
                 let bare = PlaceKey::bare(local, constant.const_.ty());
-                sites.push(self.hooksite_place(self.addr_of, &[dst, &bare], func, span))
+                sites.push(
+                    self.hooksite_place(self.addr_of, &[dst, &bare], func, span)
+                        .with_range(RangeArg::Unbounded),
+                )
             }
 
             // s = S { p: &mut x, n: 1 }, o = Some(p), t = (p, q), closure captures
@@ -648,7 +713,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
                 self.aggregate(dst, kind, operands, func, span, sites);
             }
 
-            // x = 1
+            // x = 1, x.f = 1
             _ => {
                 sites.push(self.hooksite_place(self.direct_write, &[dst], func, span))
             }
@@ -693,11 +758,14 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         sites: &mut HookSites<'tcx>,
     ) {
         if Self::is_thin_ptr(src.ty) {
-            sites.push(self.mixed(
-                self.load_ptr,
-                vec![self.parg(dst, func), HookArg::Addr(src.place), HookArg::Value(src.place)],
-                span,
-            ));
+            sites.push(
+                self.mixed(
+                    self.load_ptr,
+                    vec![self.parg(dst, func), HookArg::Addr(src.place), HookArg::Value(src.place)],
+                    span,
+                )
+                .binding(func.is_some()),
+            );
             return;
         }
 
@@ -894,7 +962,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         for place in places {
             if place.is_indirect() {
                 let key = self.place_key(place);
-                sites.push(self.hooksite_place(self.read, &[&key], None, span));
+                sites.push(self.hooksite_place(self.read, &[&key], None, span).with_range(RangeArg::Place(*place)));
             }
         }
     }
@@ -906,6 +974,8 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         Local::from_usize(idx)
     }
 
+    /// Whether the function being rewritten has a non-Rust ABI. Its
+    /// parameters are then expected to come from uninstrumented (C) callers.
     fn has_extern_abi(&self) -> bool {
         let def = self.body.source.def_id();
         matches!(self.tcx.def_kind(def), DefKind::Fn | DefKind::AssocFn)
@@ -936,7 +1006,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
     }
 
     fn hooksite_consts(hook_fn: DefId, values: Vec<usize>, span: Span) -> HookSite<'tcx> {
-        HookSite::new(hook_fn, ArgsKind::Consts(values), span)
+        HookSite::new(hook_fn, ArgsKind::Consts(values), span, false)
     }
 
     // A hook whose arguments are places
@@ -947,6 +1017,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         mut func: Option<&Operand<'tcx>>,
         span: Span,
     ) -> HookSite<'tcx> {
+        let binds_arg = func.is_some();
         let args = places
             .iter()
             .map(|key| {
@@ -961,12 +1032,12 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             })
             .collect();
 
-        HookSite::new(hook_fn, ArgsKind::Identity(args), span)
+        HookSite::new(hook_fn, ArgsKind::Identity(args), span, binds_arg)
     }
 
     // A hook with place arguments and runtime values (addresses, pointer values)
     fn mixed(&self, hook_fn: DefId, args: Vec<HookArg<'tcx>>, span: Span) -> HookSite<'tcx> {
-        HookSite::new(hook_fn, ArgsKind::Mixed(args), span)
+        HookSite::new(hook_fn, ArgsKind::Mixed(args), span, false)
     }
 
     // The (local, slot_path, deref_path, name) argument for key
@@ -983,5 +1054,30 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
 
     fn is_ptr_like(ty: Ty<'_>) -> bool {
         matches!(ty.kind(), ty::RawPtr(..) | ty::Ref(..))
+    }
+
+    /// Whether a borrowed place is reached through the pointer in its local
+    /// (`*q`, `(*q).f`, `(*q)[i]`): the borrow then derives from that
+    /// pointer's tag, not from the local's own storage.
+    fn place_deref(referent: &Place) -> bool {
+        referent.projection.first() == Some(&ProjectionElem::Deref)
+    }
+
+    /// The range a borrow of `referent` covers: the part of its object that
+    /// the borrow checker tells apart. A field narrows it, while an index does
+    /// not (`&mut a[0]` and `&mut a[1]` conflict), so the extent is the place
+    /// cut after its last field. Without a field, a borrow of a local covers
+    /// the whole local, and one through a pointer (`&*q`, `&(*q)[i]`) the
+    /// extent of the pointer's tag (`Unbounded`: not narrowed).
+    fn extent_range(&self, referent: &Place<'tcx>) -> RangeArg<'tcx> {
+        let field = referent.projection.iter().rposition(|elem| matches!(elem, ProjectionElem::Field(..)));
+        match field {
+            Some(i) => RangeArg::Place(Place {
+                local: referent.local,
+                projection: self.tcx.mk_place_elems(&referent.projection[..=i]),
+            }),
+            None if Self::place_deref(referent) => RangeArg::Unbounded,
+            None => RangeArg::Place(Place::from(referent.local)),
+        }
     }
 }

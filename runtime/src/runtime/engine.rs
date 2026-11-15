@@ -1,26 +1,68 @@
 use super::frames::{CalleeKind, Frame, Frames};
-use super::local::{Local, Metadata, NamedLocal, Site, Slot};
+use super::hash::{FastMap, FastSet};
+use super::local::{Local, Metadata, NamedLocal, Site, Slot, TEMP};
 use super::path::Path;
-use super::tag::{Tag, TagId};
+use super::tag::{Range, Tag, TagId};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashSet};
 use std::panic::Location;
-use std::sync::Arc;
 
 #[derive(Clone, Copy)]
 struct HeapEntry {
     tag: TagId,
+    /// The pointer's value when it was stored. It tells a stale entry: memory
+    /// rewritten without a hook (uninstrumented code, a dropped assignment
+    /// hook) keeps the entry of the pointer it held before.
     value: usize,
 }
 
+/// What `heap_lookup` found at an address.
+enum Entry {
+    Current(TagId),
+    /// An entry for another pointer than the one in memory; dropped.
+    Stale,
+    None,
+}
+
+/// What identifies a violation: the access and its site, the accessed tag's
+/// site, and the invalidating write's site and its tag's site. A violation is
+/// reported once per cause, so a site invalidated by two different writes, or
+/// reached through two different tags, is reported for each.
+type Cause = (
+    ActionKind,
+    &'static Location<'static>,
+    &'static Location<'static>,
+    &'static Location<'static>,
+    &'static Location<'static>,
+    Option<&'static Location<'static>>,
+);
+
 pub struct Engine {
     next_tag_id: TagId,
-    tags: HashMap<TagId, Tag>,
-    valid_by_root: HashMap<TagId, HashSet<TagId>>,
+    tags: FastMap<TagId, Tag>,
+    /// Valid tags of each root. A write can only invalidate tags sharing its
+    /// root, and an invalidated tag never becomes valid again, so this is the
+    /// complete set of candidates for invalidation.
+    valid_by_root: FastMap<TagId, FastSet<TagId>>,
     frames: Frames,
+    /// Violations detected since the last `take_violations`.
     violations: Vec<Violation>,
+    /// Lineage losses detected since the last `take_lost_lineage`.
     lost_lineage: Vec<LostLineage>,
+    /// Origins already reported as lost lineage.
     reported: HashSet<(Reason, &'static Location<'static>)>,
+    /// Causes already reported as violations.
+    reported_violations: FastSet<Cause>,
+    /// Accesses outside an extent already reported: the access, its site,
+    /// where the pointer was set, and where its extent was set.
+    reported_extents: FastSet<(
+        ActionKind,
+        &'static Location<'static>,
+        &'static Location<'static>,
+        &'static Location<'static>,
+    )>,
+    /// Shadow memory: the tag of each pointer value stored in memory, by the
+    /// address it is stored at.
     heap: BTreeMap<usize, HeapEntry>,
 }
 
@@ -28,12 +70,14 @@ impl Engine {
     pub fn new() -> Self {
         Self {
             next_tag_id: TagId::default(),
-            tags: HashMap::new(),
-            valid_by_root: HashMap::new(),
+            tags: FastMap::default(),
+            valid_by_root: FastMap::default(),
             frames: Frames::new(),
             violations: Vec::new(),
             lost_lineage: Vec::new(),
             reported: HashSet::new(),
+            reported_violations: FastSet::default(),
+            reported_extents: FastSet::default(),
             heap: BTreeMap::new(),
         }
     }
@@ -48,10 +92,11 @@ impl Engine {
 }
 
 impl Engine {
+    /// Registers `tag`, owned by the top frame (`on_top`) or the current one.
     fn register_tag(&mut self, mut tag: Tag, set_root: bool, on_top: bool) -> TagId {
         let tag_id = self.next_tag_id.next();
-        
-        if set_root { 
+
+        if set_root {
             tag.root = tag_id;
         }
         if tag.is_valid() {
@@ -70,23 +115,28 @@ impl Engine {
         }
     }
 
-    fn fresh_root(&mut self, metadata: super::local::Metadata, on_top: bool) -> TagId {
+    fn fresh_root(&mut self, metadata: Metadata, on_top: bool) -> TagId {
+        let frame = self.root_frame(on_top).id;
+        let extent_site = metadata.site.location;
         self.register_tag(
             Tag {
                 root: TagId::default(),
+                extent: Range::ALL,
+                extent_site,
                 parent: None,
                 invby: None,
                 path: Path::EMPTY,
                 written: false,
                 foreign_read: None,
                 metadata,
+                frame,
             },
             true,
             on_top,
         )
     }
 
-    fn root(&mut self, loc: &NamedLocal, site: &Arc<Site>, lhs: bool) -> TagId {
+    fn root(&mut self, loc: &NamedLocal, site: &Site, lhs: bool) -> TagId {
         if let Some(&id) = self.root_frame(lhs).roots.get(&loc.local) {
             return id;
         }
@@ -96,14 +146,33 @@ impl Engine {
         id
     }
 
-    fn derive(&mut self, src_id: TagId, extra: Path, dst: &NamedLocal, site: Arc<Site>) {
-        let metadata = dst.metadata(site);
-        
+    /// Derives a child of `src_id` for `dst`, at `extra` below the source's
+    /// path, covering `extent`, or the same bytes as its parent if `None`.
+    fn derive(&mut self, src_id: TagId, extra: Path, dst: &NamedLocal, site: Site, extent: Option<Range>) {
+        let mut metadata = dst.metadata(site);
+        let frame = self.frames.top().id;
+
         let derived = match self.tags.get(&src_id) {
             Some(src) => {
-                let (root, invby, path) = (src.root, src.invby.clone(), src.path.join(extra));
+                if metadata.name == TEMP {
+                    metadata.from = self.named_ancestor(src_id, frame);
+                }
+                let (root, invby, path) = (src.root, src.inherited_invalidation(), src.path.join(extra));
+                let extent_site = if extent.is_some() { metadata.site.location } else { src.extent_site };
+                let extent = extent.unwrap_or(src.extent);
                 self.register_tag(
-                    Tag { root, parent: Some(src_id), invby, path, written: false, foreign_read: None, metadata },
+                    Tag {
+                        root,
+                        extent,
+                        extent_site,
+                        parent: Some(src_id),
+                        invby,
+                        path,
+                        written: false,
+                        foreign_read: None,
+                        metadata,
+                        frame,
+                    },
                     false,
                     true,
                 )
@@ -114,46 +183,90 @@ impl Engine {
         self.frames.top().track(dst.slot(), derived);
     }
 
-    fn adopt(&mut self, callee: &mut Frame, ret: TagId) {
-        let caller = self.frames.top();
-
-        let mut cur = Some(ret);
-
-        while let Some(id) = cur {
-            if !callee.owned.remove(&id) {
+    /// The nearest pointer named in frame `frame` that `tag_id` is or derives
+    /// from, for a temporary of that frame: ancestors created in other
+    /// frames are skipped, so that a value returned by a callee (`p.offset(1)`)
+    /// is named after the caller's pointer, not the callee's parameter.
+    fn named_ancestor(&self, tag_id: TagId, frame: u64) -> &'static str {
+        /// Bounds the walk through callees' tags; past it, the name is unknown.
+        const MAX_STEPS: usize = 64;
+        let mut current = Some(tag_id);
+        for _ in 0..MAX_STEPS {
+            let Some(tag) = current.and_then(|id| self.tags.get(&id)) else {
                 break;
+            };
+            if tag.frame == frame {
+                return tag.metadata.from;
             }
-            caller.owned.insert(id);
-            cur = self.tags.get(&id).and_then(|t| t.parent);
+            current = tag.parent;
         }
+        TEMP
     }
 
-    fn lineage(&self, tag_id: TagId) -> HashSet<TagId> {
+    fn lineage(&self, tag_id: TagId) -> FastSet<TagId> {
         std::iter::successors(Some(tag_id), |id| self.tags.get(id).and_then(|t| t.parent)).collect()
     }
 
-    fn access(&mut self, tag_id: TagId, site: &Arc<Site>, action: ActionKind) -> bool {
+    fn access(&mut self, tag_id: TagId, site: &Site, action: ActionKind) -> bool {
         let Some(tag) = self.tags.get(&tag_id) else {
             return true;
         };
-
-        if let Some((by_metadata, by_site)) = tag.invby.clone() {
+        let Some(invby) = &tag.invby else {
+            return true;
+        };
+        // The tag the write hit, unless the record already names it: the
+        // accessed tag is (a temporary derived from) the pointer of that name.
+        let from = tag.metadata.from;
+        let hit = invby.hit.as_ref().filter(|hit| from == TEMP || hit.from != from);
+        // Only the first violation of a cause in a process is reported, so a
+        // repeated one costs a lookup instead of a backtrace and a log record.
+        let cause = (
+            action,
+            site.location,
+            tag.metadata.site.location,
+            invby.site.location,
+            invby.by.site.location,
+            hit.map(|hit| hit.site.location),
+        );
+        if self.reported_violations.insert(cause) {
             self.violations.push(Violation::new(
                 tag.metadata.clone(),
                 action,
-                site.clone(),
-                by_metadata,
-                by_site,
+                Site::with_backtrace(site),
+                invby.by.clone(),
+                invby.site.clone(),
+                hit.cloned(),
             ));
-            return false;
         }
-        true
+        false
     }
 
-    fn read_tag(&mut self, tag_id: TagId, rel: Path, site: &Arc<Site>) {
+    /// Reports an access to bytes outside the extent of the pointer's tag:
+    /// the pointer left the field it was borrowed from (`container_of`, a
+    /// header before the data), which a reference to the field cannot do
+    /// (issue 4, 4.2 (d)). Once per access, pointer and extent site.
+    fn check_extent(&mut self, tag_id: TagId, at: Range, site: &Site, action: ActionKind) {
+        let Some(tag) = self.tags.get(&tag_id) else {
+            return;
+        };
+        if tag.extent == Range::ALL || at == Range::ALL || tag.extent.contains(&at) {
+            return;
+        }
+        let key = (action, site.location, tag.metadata.site.location, tag.extent_site);
+        if self.reported_extents.insert(key) {
+            self.violations.push(Violation::out_of_extent(
+                tag.metadata.clone(),
+                action,
+                Site::with_backtrace(site),
+                tag.extent_site,
+            ));
+        }
+    }
+
+    fn read_tag(&mut self, tag_id: TagId, rel: Path, site: &Site) {
         if !self.access(tag_id, site, ActionKind::Read) {
             return;
-    }
+        }
 
         let Some(tag) = self.tags.get(&tag_id) else {
             return;
@@ -199,7 +312,7 @@ impl Engine {
         }
     }
 
-    fn write_tag(&mut self, tag_id: TagId, rel: Path, site: &Arc<Site>) {
+    fn write_tag(&mut self, tag_id: TagId, rel: Path, site: &Site) {
         if !self.access(tag_id, site, ActionKind::Write) {
             return;
         }
@@ -211,9 +324,10 @@ impl Engine {
                 self.violations.push(Violation::new(
                     tag.metadata.clone(),
                     ActionKind::Write,
-                    site.clone(),
+                    Site::with_backtrace(site),
                     by_metadata,
                     by_site,
+                    None,
                 ));
             }
         }
@@ -232,7 +346,7 @@ impl Engine {
                 let keep = lineage.contains(id)
                     || !tags.get(id).map_or(true, |t| t.path.overlaps(written));
                 if !keep {
-                invalid_tags.push(*id);
+                    invalid_tags.push(*id);
                 }
                 keep
             });
@@ -253,10 +367,18 @@ impl Engine {
 }
 
 impl Engine {
+    /// `callee` is the instrumenter's encoding of `CalleeKind`.
     pub fn call_begin(&mut self, _nargs: usize, callee: usize) {
         self.frames.push(CalleeKind::from_code(callee));
     }
 
+    /// Entry of an instrumented function. Claims the frame pushed by an
+    /// instrumented caller's `call_begin`; otherwise the caller is not
+    /// instrumented (FFI, function pointer, uninstrumented std code) and the
+    /// function gets a fresh frame of its own.
+    ///
+    /// An instrumented caller binds every parameter before the call; the
+    /// parameters left unbound come from uninstrumented code.
     pub fn fn_entry(&mut self, arg_count: usize, extern_abi: bool, location: &'static Location<'static>) {
         let top = self.frames.top();
         if top.pending {
@@ -275,6 +397,9 @@ impl Engine {
         }
     }
 
+    /// Return from an instrumented function. Only frames pushed by
+    /// `fn_entry` are popped here; the others are popped by the caller's
+    /// `call_ret`.
     pub fn fn_exit(&mut self) {
         if self.frames.top().foreign {
             let frame = self.frames.pop();
@@ -282,7 +407,7 @@ impl Engine {
         }
     }
 
-    pub fn call_ret(&mut self, dst: NamedLocal, site: Arc<Site>) {
+    pub fn call_ret(&mut self, dst: NamedLocal, site: Site) {
         let mut callee = self.frames.pop();
         let ret_local = Local::new(0);
 
@@ -294,13 +419,15 @@ impl Engine {
         }
 
         let leaves = callee.shadow.entries(ret_local);
+        // An instrumented callee records why its return value is untracked;
+        // otherwise the callee kind tells.
         let origin = callee
             .origins
             .nearest(Slot { local: ret_local, path: Path::EMPTY })
             .unwrap_or(Origin {
-                    reason: callee.callee.untracked_return(),
-                    location: site.location,
-                });
+                reason: callee.callee.untracked_return(),
+                location: site.location,
+            });
 
         if let Some(&root) = self.frames.top().roots.get(&dst.local) {
             self.write_tag(root, dst.path, &site);
@@ -309,7 +436,7 @@ impl Engine {
 
         for (leaf, tag) in leaves {
             self.adopt(&mut callee, tag);
-            self.derive(tag, Path::EMPTY, &dst.with_path(dst.path.join(leaf)), site.clone());
+            self.derive(tag, Path::EMPTY, &dst.with_path(dst.path.join(leaf)), site.clone(), None);
         }
 
         self.free_frame(callee);
@@ -318,6 +445,19 @@ impl Engine {
     pub fn call_end(&mut self) {
         let frame = self.frames.pop();
         self.free_frame(frame);
+    }
+
+    /// Moves `tag`, and the ancestors only the callee's frame owned, to the
+    /// caller's frame, so that a returned pointer outlives the callee.
+    fn adopt(&mut self, callee: &mut Frame, tag: TagId) {
+        let mut cur = Some(tag);
+        while let Some(id) = cur {
+            if !callee.owned.remove(&id) {
+                break;
+            }
+            self.frames.top().owned.insert(id);
+            cur = self.tags.get(&id).and_then(|t| t.parent);
+        }
     }
 
     fn free_frame(&mut self, frame: Frame) {
@@ -335,7 +475,9 @@ impl Engine {
 }
 
 impl Engine {
-    fn get_or_create_ptr_tag(&mut self, var: &NamedLocal, site: &Arc<Site>) -> TagId {
+    /// Tag of pointer `var`, creating a fresh root (and reporting the lost
+    /// lineage) if its value is untracked in the current frame.
+    fn get_or_create_ptr_tag(&mut self, var: &NamedLocal, site: &Site) -> TagId {
         let slot = var.slot();
         let frame = self.frames.current();
         if let Some(id) = frame.shadow.get(slot) {
@@ -353,16 +495,18 @@ impl Engine {
         tag_id
     }
 
-    fn report_lost_lineage(&mut self, name: &'static str, origin: Origin, first_use: &Arc<Site>) {
+    fn report_lost_lineage(&mut self, name: &'static str, origin: Origin, first_use: &Site) {
         if origin.reason == Reason::ExternParam {
             return;
         }
         if self.reported.insert((origin.reason, origin.location)) {
-            self.lost_lineage.push(LostLineage { name, origin, first_use: first_use.clone() });
+            self.lost_lineage.push(LostLineage { name, origin, first_use: Site::with_backtrace(first_use) });
         }
     }
 
-    fn assign_untracked(&mut self, loc: NamedLocal, site: Arc<Site>, reason: Reason) {
+    /// `loc` is assigned a value that is not derived from a tracked pointer:
+    /// any tag it held is stale.
+    fn assign_untracked(&mut self, loc: NamedLocal, site: Site, reason: Reason) {
         if let Some(&root) = self.frames.top().roots.get(&loc.local) {
             self.write_tag(root, loc.path, &site);
         }
@@ -371,50 +515,67 @@ impl Engine {
             .untrack_range(loc.local, loc.path, Origin { reason, location: site.location });
     }
 
-    pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, site: Arc<Site>) {
+    /// `dst = &loc..`, covering `extent` of `loc` (`Range::ALL`: the same
+    /// bytes as the pointer `loc` derives from, or the whole object).
+    pub fn addr_of(&mut self, dst: NamedLocal, loc: NamedLocal, extent: Range, site: Site) {
+        let extent = (extent != Range::ALL).then_some(extent);
         match loc.deref {
             None => {
                 let root_id = self.root(&loc, &site, false);
-                self.derive(root_id, loc.path, &dst, site);
+                self.derive(root_id, loc.path, &dst, site, extent);
             }
             Some(rel) => {
                 let src_tag = self.get_or_create_ptr_tag(&loc, &site);
-                self.derive(src_tag, rel, &dst, site);
+                self.derive(src_tag, rel, &dst, site, extent);
             }
         }
     }
 
-    pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
+    pub fn ptr_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Site) {
         let src_tag = self.get_or_create_ptr_tag(&src, &site);
-        self.derive(src_tag, src.deref.unwrap_or(Path::EMPTY), &dst, site);
+        self.derive(src_tag, src.deref.unwrap_or(Path::EMPTY), &dst, site, None);
     }
 
-    pub fn read(&mut self, var: NamedLocal, site: Arc<Site>) {
+    /// `.. = *var..`, reading the bytes `at`.
+    pub fn read(&mut self, var: NamedLocal, at: Range, site: Site) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
+        self.check_extent(tag_id, at, &site, ActionKind::Read);
         self.read_tag(tag_id, var.deref.unwrap_or(Path::EMPTY), &site);
     }
 
-    pub fn write(&mut self, var: NamedLocal, site: Arc<Site>) {
+    /// `*var.. = ..`, writing the bytes `at`.
+    pub fn write(&mut self, var: NamedLocal, at: Range, site: Site) {
         let tag_id = self.get_or_create_ptr_tag(&var, &site);
+        self.check_extent(tag_id, at, &site, ActionKind::Write);
         self.write_tag(tag_id, var.deref.unwrap_or(Path::EMPTY), &site);
     }
 
-    pub fn direct_write(&mut self, loc: NamedLocal, site: Arc<Site>) {
+    pub fn direct_write(&mut self, loc: NamedLocal, site: Site) {
         self.assign_untracked(loc, site, Reason::Assign);
     }
 
-    pub fn load(&mut self, dst: NamedLocal, site: Arc<Site>) {
+    /// `x = *p`: the value read from memory has no tag.
+    pub fn load(&mut self, dst: NamedLocal, site: Site) {
         self.assign_untracked(dst, site, Reason::Load);
     }
 
-    pub fn load_ptr(&mut self, dst: NamedLocal, addr: usize, value: usize, site: Arc<Site>) {
+    /// `p = a as *mut T`: a pointer made from an integer has no tag.
+    pub fn from_int(&mut self, dst: NamedLocal, site: Site) {
+        self.assign_untracked(dst, site, Reason::Integer);
+    }
+
+    /// `p = *q`, `p = (*q).f`: a pointer read from memory at `addr`, whose
+    /// value is `value`. Derives from the tag stored there; with none, or a
+    /// stale one, `p` is untracked, as by `load`.
+    pub fn load_ptr(&mut self, dst: NamedLocal, addr: usize, value: usize, site: Site) {
         match self.heap_lookup(addr, value) {
-            Some(tag) => self.derive(tag, Path::EMPTY, &dst, site),
-            None => self.assign_untracked(dst, site, Reason::Load),
+            Entry::Current(tag) => self.derive(tag, Path::EMPTY, &dst, site, None),
+            Entry::Stale => self.assign_untracked(dst, site, Reason::StaleMemory),
+            Entry::None => self.assign_untracked(dst, site, Reason::Load),
         }
     }
 
-    pub fn store_ptr(&mut self, addr: usize, value: usize, src: NamedLocal, _site: Arc<Site>) {
+    pub fn store_ptr(&mut self, addr: usize, value: usize, src: NamedLocal, _site: Site) {
         let tag = self.frames.current().shadow.get(src.slot());
         match tag {
             Some(tag) if self.tags.contains_key(&tag) => {
@@ -427,18 +588,18 @@ impl Engine {
         }
     }
 
-    pub fn heap_copy(&mut self, dst_addr: usize, src_addr: usize, value: usize, _site: Arc<Site>) {
+    pub fn heap_copy(&mut self, dst_addr: usize, src_addr: usize, value: usize, _site: Site) {
         match self.heap_lookup(src_addr, value) {
-            Some(tag) => {
+            Entry::Current(tag) => {
                 self.heap.insert(dst_addr, HeapEntry { tag, value });
             }
-            None => {
+            _ => {
                 self.heap.remove(&dst_addr);
             }
         }
     }
 
-    pub fn slot_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Arc<Site>) {
+    pub fn slot_copy(&mut self, dst: NamedLocal, src: NamedLocal, site: Site) {
         let (tracked, origins, fallback) = {
             let frame = self.frames.current();
             let below = |p: &Path| src.path.is_prefix_of(*p);
@@ -460,17 +621,17 @@ impl Engine {
             self.frames.top().origins.insert(Slot { local: dst.local, path: rel(p) }, origin);
         }
         for (p, tag) in tracked {
-            self.derive(tag, Path::EMPTY, &dst.with_path(rel(p)), site.clone());
+            self.derive(tag, Path::EMPTY, &dst.with_path(rel(p)), site.clone(), None);
         }
     }
 
-    pub fn extern_access(&mut self, var: NamedLocal, value: usize, kind: usize, site: Arc<Site>) {
+    pub fn extern_access(&mut self, var: NamedLocal, value: usize, kind: usize, site: Site) {
         if value == 0 {
             return;
         }
         match kind {
-            0 => self.read(var, site),
-            1 => self.write(var, site),
+            0 => self.read(var, Range::ALL, site),
+            1 => self.write(var, Range::ALL, site),
             _ => {
                 if let Some(tag) = self.frames.current().shadow.get(var.slot()) {
                     self.access(tag, &site, ActionKind::Read);
@@ -479,7 +640,7 @@ impl Engine {
         }
     }
 
-    pub fn extern_free(&mut self, var: NamedLocal, value: usize, site: Arc<Site>) {
+    pub fn extern_free(&mut self, var: NamedLocal, value: usize, site: Site) {
         if value == 0 {
             return;
         }
@@ -493,7 +654,7 @@ impl Engine {
             return;
         }
 
-        let by = Metadata { name: "free", site: site.clone() };
+        let by = Metadata { name: "free", from: "free", site: site.clone() };
         let victims: Vec<TagId> = self
             .valid_by_root
             .remove(&root)
@@ -506,7 +667,7 @@ impl Engine {
         }
     }
 
-    pub fn fresh_ptr(&mut self, dst: NamedLocal, site: Arc<Site>) {
+    pub fn fresh_ptr(&mut self, dst: NamedLocal, site: Site) {
         if let Some(&root) = self.frames.top().roots.get(&dst.local) {
             self.write_tag(root, dst.path, &site);
         }
@@ -520,7 +681,7 @@ impl Engine {
         self.frames.top().track(dst.slot(), id);
     }
 
-    pub fn fresh_ptr_ptr(&mut self, dst: NamedLocal, addr: usize, inner_value: usize, site: Arc<Site>) {
+    pub fn fresh_ptr_ptr(&mut self, dst: NamedLocal, addr: usize, inner_value: usize, site: Site) {
         let metadata = dst.metadata(site.clone());
         self.fresh_ptr(dst, site);
         let inner = self.fresh_root(metadata, true);
@@ -528,11 +689,11 @@ impl Engine {
         self.heap.insert(addr, HeapEntry { tag: inner, value: inner_value });
     }
 
-    pub fn foreign_ret(&mut self, dst: NamedLocal, site: Arc<Site>) {
+    pub fn foreign_ret(&mut self, dst: NamedLocal, site: Site) {
         self.assign_untracked(dst, site, Reason::ForeignCall);
     }
 
-    pub fn mem_copy(&mut self, dst: usize, src: usize, n: usize, _site: Arc<Site>) {
+    pub fn mem_copy(&mut self, dst: usize, src: usize, n: usize, _site: Site) {
         if n == 0 || dst == src {
             return;
         }
@@ -547,11 +708,24 @@ impl Engine {
         }
     }
 
-    fn heap_lookup(&self, addr: usize, value: usize) -> Option<TagId> {
-        let entry = self.heap.get(&addr)?;
-        (entry.value == value && self.tags.contains_key(&entry.tag)).then_some(entry.tag)
+    /// The entry at `addr`, for the pointer `value` read there. A stale
+    /// entry is dropped, so it is found stale once.
+    fn heap_lookup(&mut self, addr: usize, value: usize) -> Entry {
+        let Some(&entry) = self.heap.get(&addr) else {
+            return Entry::None;
+        };
+        if !self.tags.contains_key(&entry.tag) {
+            return Entry::None;
+        }
+        if entry.value == value {
+            return Entry::Current(entry.tag);
+        }
+        self.heap.remove(&addr);
+        Entry::Stale
     }
 
+    /// `tag` and its ancestors are now reachable from memory: the base frame
+    /// owns them, so they outlive the frame that created them.
     fn escape(&mut self, tag: TagId) {
         let mut cur = Some(tag);
         while let Some(id) = cur {
