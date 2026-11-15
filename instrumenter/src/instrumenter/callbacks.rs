@@ -30,7 +30,6 @@ impl MirRewriterCallbacks {
         Self::rewrite_mir(tcx, body)
     };
 
-    
     const EXTERN_MIR: for<'tcx> fn(TyCtxt<'tcx>, DefId) -> &'tcx Body<'tcx> = |tcx, def| {
         let body = (DEFAULT_QUERY_PROVIDERS.extern_queries.optimized_mir)(tcx, def);
 

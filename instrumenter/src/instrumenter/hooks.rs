@@ -1,10 +1,10 @@
-use super::hook_sites::{HookSites, HookSite, ArgsKind, HookArg, Pos};
+use super::hook_sites::{HookSites, HookSite, ArgsKind, HookArg, Pos, RangeArg};
 use super::named_local::NamedLocal;
 use rustc_middle::mir::interpret::Allocation;
 use rustc_middle::mir::{
-    AggregateKind, BasicBlock, BasicBlockData, Body, CallSource, CastKind, Const, ConstOperand, ConstValue,
-    LocalDecl, Operand, Place, RawPtrKind, Rvalue, SourceInfo, Statement, StatementKind, 
-    Terminator, TerminatorKind, UnwindAction,
+    AggregateKind, BasicBlock, BasicBlockData, Body, CallSource, CastKind, Const, ConstOperand,
+    ConstValue, LocalDecl, NullOp, Operand, Place, RawPtrKind, Rvalue, SourceInfo, Statement,
+    StatementKind, Terminator, TerminatorKind, UnwindAction, UnwindTerminateReason,
 };
 use rustc_middle::ty::{self, Ty, TyCtxt};
 use rustc_span::{Span, DUMMY_SP};
@@ -35,6 +35,12 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
             return;
         }
 
+        // Hooks share the cleanup-ness of the block they instrument: a hook in front of
+        // a cleanup block is where unwinding enters, so it must be a cleanup block too
+        // (off MSVC, codegen emits a landing pad only for edges into blocks marked
+        // cleanup; an unwind edge into an unmarked one is invalid IR, on which LLVM's
+        // instruction selection spins forever).
+        // (`is_cleanup` below is the original block's.)
         let n = self.body.basic_blocks[bb_idx].statements.len();
         let mut pre: Vec<Vec<HookSite<'tcx>>> = (0..=n).map(|_| Vec::new()).collect();
         let mut post: Vec<HookSite<'tcx>> = Vec::new();
@@ -56,7 +62,7 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         let mut original_stmts = statements.into_iter();
         for i in 0..=n {
             for site in &pre[i] {
-                let mut hook = self.generate_hook(site, None);
+                let mut hook = self.generate_hook(site, None, is_cleanup);
                 pending.append(&mut hook.statements);
                 hook.statements = std::mem::take(&mut pending);
                 chain.push(hook);
@@ -72,7 +78,7 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
             _ => None,
         };
         let post_blocks: Vec<BasicBlockData<'tcx>> = match old_target {
-            Some(_) => post.iter().map(|site| self.generate_hook(site, None)).collect(),
+            Some(_) => post.iter().map(|site| self.generate_hook(site, None, is_cleanup)).collect(),
             None => Vec::new(),
         };
         self.finish(bb_idx, chain, tail, post_blocks, old_target);
@@ -139,11 +145,16 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         }
     }
 
-    fn generate_hook(&mut self, site: &HookSite<'tcx>, target: Option<BasicBlock>) -> BasicBlockData<'tcx> {
+    fn generate_hook(
+        &mut self,
+        site: &HookSite<'tcx>,
+        target: Option<BasicBlock>,
+        is_cleanup: bool,
+    ) -> BasicBlockData<'tcx> {
         let span = site.span();
         let mut statements = Vec::new();
 
-        let args: Vec<Spanned<Operand<'tcx>>> = 
+        let mut args: Vec<Spanned<Operand<'tcx>>> = 
             match site.args() {
                 ArgsKind::Identity(args) => {
                     args
@@ -180,6 +191,11 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
                 }
             };
 
+        for range in site.ranges() {
+            let operand = self.range_operand(&mut statements, range, span);
+            args.push(Spanned { node: operand, span });
+        }
+
         let ret_local = self.body.local_decls.push(LocalDecl::new(self.tcx.types.unit, span));
         let destination = Place::from(ret_local);
         let func = Operand::function_handle(self.tcx, site.hook_fn(), [], span);
@@ -194,12 +210,18 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
                         args: args.into(),
                         destination,
                         target,
-                        unwind: UnwindAction::Continue,
+                        // A call in cleanup code may not unwind again: a hook that
+                        // panics while unwinding aborts, as any such call does.
+                        unwind: if is_cleanup {
+                            UnwindAction::Terminate(UnwindTerminateReason::InCleanup)
+                        } else {
+                            UnwindAction::Continue
+                        },
                         call_source: CallSource::Misc,
                         fn_span: span,
                     },
                 }),
-            is_cleanup: false,
+            is_cleanup,
         }
     }
 
@@ -275,6 +297,65 @@ impl<'tcx, 'a> HookInjector<'tcx, 'a> {
         });
 
         Operand::Move(Place::from(tmp))
+    }
+
+    /// `(address, size)` of a range, as a `(usize, usize)` tuple. The address
+    /// is taken as rustc's own alignment checks do (`&raw const place as
+    /// *const ()`, transmuted to `usize`); the size is `size_of` the place's
+    /// type, evaluated at run time, so it holds in generic code too. An
+    /// unsized place, or an unbounded range, is `(0, usize::MAX)`.
+    fn range_operand(&mut self, statements: &mut Vec<Statement<'tcx>>, range: &RangeArg<'tcx>, span: Span) -> Operand<'tcx> {
+        let tcx = self.tcx;
+        let usize_ty = tcx.types.usize;
+        let unbounded = (self.uint_operand(usize_ty, 0), self.uint_operand(usize_ty, usize::MAX as u128));
+
+        let (addr, size) = match range {
+            RangeArg::Unbounded => unbounded,
+            RangeArg::Place(place) => {
+                let ty = place.ty(&self.body.local_decls, tcx).ty;
+                let typing_env = ty::TypingEnv::post_analysis(tcx, self.body.source.def_id());
+                if !ty.is_sized(tcx, typing_env) {
+                    unbounded
+                } else {
+                    let raw_ty = Ty::new_imm_ptr(tcx, ty);
+                    let unit_ptr_ty = Ty::new_imm_ptr(tcx, tcx.types.unit);
+                    let raw = self.push_temp(statements, raw_ty, Rvalue::RawPtr(RawPtrKind::Const, *place), span);
+                    let thin = self.push_temp(
+                        statements,
+                        unit_ptr_ty,
+                        Rvalue::Cast(CastKind::PtrToPtr, Operand::Move(Place::from(raw)), unit_ptr_ty),
+                        span,
+                    );
+                    let addr = self.push_temp(
+                        statements,
+                        usize_ty,
+                        Rvalue::Cast(CastKind::Transmute, Operand::Move(Place::from(thin)), usize_ty),
+                        span,
+                    );
+                    let size = self.push_temp(statements, usize_ty, Rvalue::NullaryOp(NullOp::SizeOf, ty), span);
+                    (Operand::Move(Place::from(addr)), Operand::Move(Place::from(size)))
+                }
+            }
+        };
+
+        let tuple_ty = Ty::new_tup(tcx, &[usize_ty, usize_ty]);
+        let fields: IndexVec<FieldIdx, Operand<'tcx>> = [addr, size].into_iter().collect();
+        let tuple = self.push_temp(
+            statements,
+            tuple_ty,
+            Rvalue::Aggregate(Box::new(AggregateKind::Tuple), fields),
+            span,
+        );
+        Operand::Move(Place::from(tuple))
+    }
+
+    fn push_temp(&mut self, statements: &mut Vec<Statement<'tcx>>, ty: Ty<'tcx>, rvalue: Rvalue<'tcx>, span: Span) -> rustc_middle::mir::Local {
+        let tmp = self.body.local_decls.push(LocalDecl::new(ty, span));
+        statements.push(Statement {
+            source_info: SourceInfo::outermost(span),
+            kind: StatementKind::Assign(Box::new((Place::from(tmp), rvalue))),
+        });
+        tmp
     }
 
     fn str_operand(&self, s: &str) -> Operand<'tcx> {
