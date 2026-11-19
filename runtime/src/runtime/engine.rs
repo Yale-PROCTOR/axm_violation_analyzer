@@ -64,6 +64,12 @@ pub struct Engine {
     /// Shadow memory: the tag of each pointer value stored in memory, by the
     /// address it is stored at.
     heap: BTreeMap<usize, HeapEntry>,
+    /// Address-taken pointer locals (and pointer fields of locals), by
+    /// address: the frame's id and the slot (`spill_ptr`). A pointer stored
+    /// at such an address is the local's from then on, as if assigned to it
+    /// (issue 5, changes.md 15). An entry of a popped frame is dropped when
+    /// found.
+    ptr_locals: BTreeMap<usize, (u64, NamedLocal)>,
 }
 
 impl Engine {
@@ -79,6 +85,7 @@ impl Engine {
             reported_violations: FastSet::default(),
             reported_extents: FastSet::default(),
             heap: BTreeMap::new(),
+            ptr_locals: BTreeMap::new(),
         }
     }
 
@@ -195,6 +202,37 @@ impl Engine {
         };
 
         self.track(true, dst.slot(), derived);
+    }
+
+    /// `derive` into the frame at `index` (an address-taken pointer local of
+    /// a caller, assigned through memory): the child is that frame's.
+    fn derive_in(&mut self, index: usize, src_id: TagId, dst: &NamedLocal, site: Site) {
+        if !self.tags.contains_key(&src_id) {
+            return;
+        }
+        let frame_id = self.frames.at(index).id;
+        let src = &self.tags[&src_id];
+        let tag = Tag {
+            root: src.root,
+            extent: src.extent,
+            extent_site: src.extent_site,
+            parent: Some(src_id),
+            invby: src.inherited_invalidation(),
+            path: src.path,
+            written: false,
+            foreign_read: None,
+            metadata: dst.metadata(site),
+            frame: frame_id,
+            holds: 0,
+            children: 0,
+        };
+        let id = self.register_tag(tag, false, true);
+        self.frames.top().owned.remove(&id);
+        self.frames.at(index).owned.insert(id);
+        self.retain(id);
+        if let Some(replaced) = self.frames.at(index).track(dst.slot(), id) {
+            self.release(replaced);
+        }
     }
 
     /// A frame entry or shadow-memory entry now holds `tag_id`.
@@ -695,30 +733,115 @@ impl Engine {
         match self.heap_lookup(addr, value) {
             Entry::Current(tag) => self.derive(tag, Path::EMPTY, &dst, site, None),
             Entry::Stale => self.assign_untracked(dst, site, Reason::StaleMemory),
-            Entry::None => self.assign_untracked(dst, site, Reason::Load),
+            Entry::None => match self.ptr_local_tag(addr, value, &site) {
+                Some(tag) => self.derive(tag, Path::EMPTY, &dst, site, None),
+                None => self.assign_untracked(dst, site, Reason::Load),
+            },
         }
     }
 
-    pub fn store_ptr(&mut self, addr: usize, value: usize, src: NamedLocal, _site: Site) {
+    /// For a load at `addr` that shadow memory has nothing for: if `addr`
+    /// is an address-taken pointer local's, the load is a use of that local
+    /// (as `get_or_create_ptr_tag`, in the local's frame), and its tag is
+    /// stored at `addr` for the loads that follow. `node = *begin` in a
+    /// callee then shares the caller's `begin` (issue 5, changes.md 15).
+    fn ptr_local_tag(&mut self, addr: usize, value: usize, site: &Site) -> Option<TagId> {
+        let &(frame_id, local) = self.ptr_locals.get(&addr)?;
+        let Some(index) = self.frames.index_of(frame_id) else {
+            self.ptr_locals.remove(&addr);
+            return None;
+        };
+        let slot = local.slot();
+        let tag = match self.frames.at(index).shadow.get(slot) {
+            Some(tag) => tag,
+            None => {
+                let origin = self.frames.at(index).origins.nearest(slot).unwrap_or(Origin {
+                    reason: Reason::Unknown,
+                    location: site.location,
+                });
+                self.report_lost_lineage(local.name, origin, site);
+                let id = self.fresh_root(local.metadata(site.clone()), true);
+                self.frames.top().owned.remove(&id);
+                self.frames.at(index).owned.insert(id);
+                self.retain(id);
+                if let Some(replaced) = self.frames.at(index).track(slot, id) {
+                    self.release(replaced);
+                }
+                id
+            }
+        };
+        self.escape(tag);
+        self.heap_insert(addr, HeapEntry { tag, value });
+        Some(tag)
+    }
+
+    pub fn store_ptr(&mut self, addr: usize, value: usize, src: NamedLocal, site: Site) {
+        let stored = self.store_ptr_in_memory(addr, value, src);
+        self.assign_ptr_local(addr, stored, &site);
+    }
+
+    /// `store_ptr` of the address-taken pointer local `src` to its own
+    /// address, after each assignment to it: the address is `src`'s.
+    pub fn spill_ptr(&mut self, addr: usize, value: usize, src: NamedLocal, _site: Site) {
+        let frame = self.frames.current().id;
+        self.ptr_locals.insert(addr, (frame, src));
+        self.store_ptr_in_memory(addr, value, src);
+    }
+
+    /// Records the tag of `src` at `addr`; returns it, if `src` has one.
+    fn store_ptr_in_memory(&mut self, addr: usize, value: usize, src: NamedLocal) -> Option<TagId> {
         let tag = self.frames.current().shadow.get(src.slot());
         match tag {
             Some(tag) if self.tags.contains_key(&tag) => {
                 self.escape(tag);
                 self.heap_insert(addr, HeapEntry { tag, value });
+                Some(tag)
             }
             _ => {
                 self.heap_remove(addr);
+                None
             }
         }
+    }
+
+    /// A pointer was stored at `addr` through memory: if `addr` is an
+    /// address-taken pointer local's, the local now holds a child of
+    /// `stored` (named after the local, in the local's frame), or nothing
+    /// tracked if `stored` is `None`. `init(&raw mut q, p)` then gives `q`
+    /// `p`'s lineage, and `*pp = &raw mut y` retargets `p`.
+    fn assign_ptr_local(&mut self, addr: usize, stored: Option<TagId>, site: &Site) {
+        let Some(&(frame_id, local)) = self.ptr_locals.get(&addr) else {
+            return;
+        };
+        let Some(index) = self.frames.index_of(frame_id) else {
+            self.ptr_locals.remove(&addr);
+            return;
+        };
+        match stored {
+            Some(src) => self.derive_in(index, src, &local, site.clone()),
+            None => {
+                let origin = Origin { reason: Reason::Assign, location: site.location };
+                for id in self.frames.at(index).untrack_range(local.local, local.path, origin) {
+                    self.release(id);
+                }
+            }
+        }
+    }
+
+    /// The address-taken pointer locals at addresses in `range`.
+    fn ptr_locals_in(&self, lo: usize, hi: usize) -> Vec<usize> {
+        self.ptr_locals.range(lo..hi).map(|(addr, _)| *addr).collect()
     }
 
     pub fn heap_copy(&mut self, dst_addr: usize, src_addr: usize, value: usize, _site: Site) {
         match self.heap_lookup(src_addr, value) {
             Entry::Current(tag) => {
                 self.heap_insert(dst_addr, HeapEntry { tag, value });
+                self.assign_ptr_local(dst_addr, Some(tag), &_site);
             }
             _ => {
                 self.heap_remove(dst_addr);
+                self.assign_ptr_local(dst_addr, None, &_site);
             }
         }
     }
@@ -813,7 +936,7 @@ impl Engine {
         self.assign_untracked(dst, site, Reason::ForeignCall);
     }
 
-    pub fn mem_copy(&mut self, dst: usize, src: usize, n: usize, _site: Site) {
+    pub fn mem_copy(&mut self, dst: usize, src: usize, n: usize, site: Site) {
         if n == 0 || dst == src {
             return;
         }
@@ -823,8 +946,13 @@ impl Engine {
         for addr in stale {
             self.heap_remove(addr);
         }
-        for (off, entry) in moved {
+        for &(off, entry) in &moved {
             self.heap_insert(dst + off, entry);
+        }
+        // Pointer locals in the copied bytes take what was copied over them.
+        for addr in self.ptr_locals_in(dst, dst.saturating_add(n)) {
+            let stored = moved.iter().find(|(off, _)| dst + off == addr).map(|(_, e)| e.tag);
+            self.assign_ptr_local(addr, stored, &site);
         }
     }
 

@@ -215,6 +215,15 @@ impl Frames {
         self.frames.iter_mut()
     }
 
+    /// Index of the live frame with id `id`, from the base.
+    pub(super) fn index_of(&self, id: u64) -> Option<usize> {
+        self.frames.iter().rposition(|frame| frame.id == id)
+    }
+
+    pub(super) fn at(&mut self, index: usize) -> &mut Frame {
+        &mut self.frames[index]
+    }
+
     pub(super) fn pop(&mut self) -> Frame {
         self.frames.pop().unwrap()
     }
