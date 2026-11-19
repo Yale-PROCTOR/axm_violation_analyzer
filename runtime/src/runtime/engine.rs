@@ -93,11 +93,20 @@ impl Engine {
 
 impl Engine {
     /// Registers `tag`, owned by the top frame (`on_top`) or the current one.
+    /// The tag starts with no holder: the caller must hold it (`track`,
+    /// `roots`, `heap_insert`) or it stays until its frame is freed.
     fn register_tag(&mut self, mut tag: Tag, set_root: bool, on_top: bool) -> TagId {
         let tag_id = self.next_tag_id.next();
 
         if set_root {
             tag.root = tag_id;
+        }
+        tag.holds = 0;
+        tag.children = 0;
+        if let Some(parent) = tag.parent {
+            if let Some(parent) = self.tags.get_mut(&parent) {
+                parent.children += 1;
+            }
         }
         if tag.is_valid() {
             self.valid_by_root.entry(tag.root).or_default().insert(tag_id);
@@ -130,6 +139,8 @@ impl Engine {
                 foreign_read: None,
                 metadata,
                 frame,
+                holds: 0,
+                children: 0,
             },
             true,
             on_top,
@@ -143,6 +154,7 @@ impl Engine {
 
         let id = self.fresh_root(loc.metadata(site.clone()), lhs);
         self.root_frame(lhs).roots.insert(loc.local, id);
+        self.retain(id);
         id
     }
 
@@ -172,6 +184,8 @@ impl Engine {
                         foreign_read: None,
                         metadata,
                         frame,
+                        holds: 0,
+                        children: 0,
                     },
                     false,
                     true,
@@ -180,7 +194,88 @@ impl Engine {
             None => self.fresh_root(metadata, true),
         };
 
-        self.frames.top().track(dst.slot(), derived);
+        self.track(true, dst.slot(), derived);
+    }
+
+    /// A frame entry or shadow-memory entry now holds `tag_id`.
+    fn retain(&mut self, tag_id: TagId) {
+        if let Some(tag) = self.tags.get_mut(&tag_id) {
+            tag.holds += 1;
+        }
+    }
+
+    /// A frame entry or shadow-memory entry no longer holds `tag_id`.
+    /// A tag freed with its frame (`free_frame`) is ignored.
+    fn release(&mut self, tag_id: TagId) {
+        if let Some(tag) = self.tags.get_mut(&tag_id) {
+            tag.holds = tag.holds.saturating_sub(1);
+            self.free_unheld(tag_id);
+        }
+    }
+
+    /// Frees `tag_id` if nothing holds it and no child links to it, then
+    /// each ancestor this left in the same state. Such a tag is unreachable:
+    /// only frame entries and shadow memory lead to tags, and parent links
+    /// only to the ancestors of live ones (issue 4, R2; issue 5, 5.1).
+    fn free_unheld(&mut self, tag_id: TagId) {
+        let mut next = Some(tag_id);
+        while let Some(id) = next {
+            match self.tags.get(&id) {
+                Some(tag) if tag.holds == 0 && tag.children == 0 => {}
+                _ => return,
+            }
+            for frame in self.frames.iter_mut().rev() {
+                if frame.owned.remove(&id) {
+                    break;
+                }
+            }
+            next = self.free_tag(id);
+        }
+    }
+
+    /// Removes `tag_id` and unlinks it from its parent; returns the parent
+    /// if it may now be unheld.
+    fn free_tag(&mut self, tag_id: TagId) -> Option<TagId> {
+        let tag = self.tags.remove(&tag_id)?;
+        if let Some(valid) = self.valid_by_root.get_mut(&tag.root) {
+            valid.remove(&tag_id);
+            if valid.is_empty() {
+                self.valid_by_root.remove(&tag.root);
+            }
+        }
+        let parent = tag.parent?;
+        let parent_tag = self.tags.get_mut(&parent)?;
+        parent_tag.children = parent_tag.children.saturating_sub(1);
+        Some(parent)
+    }
+
+    /// `slot` of the top frame (or the current one) now holds `tag_id`.
+    fn track(&mut self, top: bool, slot: Slot, tag_id: TagId) {
+        self.retain(tag_id);
+        let frame = if top { self.frames.top() } else { self.frames.current() };
+        if let Some(replaced) = frame.track(slot, tag_id) {
+            self.release(replaced);
+        }
+    }
+
+    /// `Frame::untrack_range` on the top frame, releasing the tags it held.
+    fn untrack_range(&mut self, local: Local, path: Path, origin: Origin) {
+        for id in self.frames.top().untrack_range(local, path, origin) {
+            self.release(id);
+        }
+    }
+
+    fn heap_insert(&mut self, addr: usize, entry: HeapEntry) {
+        self.retain(entry.tag);
+        if let Some(old) = self.heap.insert(addr, entry) {
+            self.release(old.tag);
+        }
+    }
+
+    fn heap_remove(&mut self, addr: usize) {
+        if let Some(old) = self.heap.remove(&addr) {
+            self.release(old.tag);
+        }
     }
 
     /// The nearest pointer named in frame `frame` that `tag_id` is or derives
@@ -203,8 +298,40 @@ impl Engine {
         TEMP
     }
 
-    fn lineage(&self, tag_id: TagId) -> FastSet<TagId> {
-        std::iter::successors(Some(tag_id), |id| self.tags.get(id).and_then(|t| t.parent)).collect()
+    /// `tag_id` and its ancestors that something still holds. An ancestor
+    /// nothing holds cannot be accessed again: its child is relinked to its
+    /// parent, and it is freed once no child needs it (issue 4, P1).
+    fn lineage(&mut self, tag_id: TagId) -> FastSet<TagId> {
+        let mut lineage = FastSet::default();
+        let mut cur = tag_id;
+        lineage.insert(cur);
+        while let Some(parent) = self.live_parent(cur) {
+            lineage.insert(parent);
+            cur = parent;
+        }
+        lineage
+    }
+
+    /// The parent of `tag_id`, skipping (and unlinking) ancestors that
+    /// nothing holds.
+    fn live_parent(&mut self, tag_id: TagId) -> Option<TagId> {
+        loop {
+            let parent = self.tags.get(&tag_id)?.parent?;
+            let Some(p) = self.tags.get(&parent) else {
+                return None;
+            };
+            if p.holds > 0 {
+                return Some(parent);
+            }
+            let Some(grandparent) = p.parent.filter(|gp| self.tags.contains_key(gp)) else {
+                return Some(parent);
+            };
+            self.tags.get_mut(&tag_id).unwrap().parent = Some(grandparent);
+            self.tags.get_mut(&grandparent).unwrap().children += 1;
+            let p = self.tags.get_mut(&parent).unwrap();
+            p.children = p.children.saturating_sub(1);
+            self.free_unheld(parent);
+        }
     }
 
     fn access(&mut self, tag_id: TagId, site: &Site, action: ActionKind) -> bool {
@@ -388,11 +515,10 @@ impl Engine {
         }
 
         let reason = if extern_abi { Reason::ExternParam } else { Reason::Param };
-        let frame = self.frames.top();
         for index in 1..=arg_count {
             let param = Local::new(index as u32);
-            if !frame.has_local(param) {
-                frame.untrack_range(param, Path::EMPTY, Origin { reason, location });
+            if !self.frames.top().has_local(param) {
+                self.untrack_range(param, Path::EMPTY, Origin { reason, location });
             }
         }
     }
@@ -432,7 +558,7 @@ impl Engine {
         if let Some(&root) = self.frames.top().roots.get(&dst.local) {
             self.write_tag(root, dst.path, &site);
         }
-        self.frames.top().untrack_range(dst.local, dst.path, origin);
+        self.untrack_range(dst.local, dst.path, origin);
 
         for (leaf, tag) in leaves {
             self.adopt(&mut callee, tag);
@@ -460,15 +586,15 @@ impl Engine {
         }
     }
 
+    /// Releases what the popped `frame`'s entries held, then frees the tags
+    /// it still owns.
     fn free_frame(&mut self, frame: Frame) {
+        for id in frame.held() {
+            self.release(id);
+        }
         for id in frame.owned {
-            if let Some(tag) = self.tags.remove(&id) {
-                if let Some(valid) = self.valid_by_root.get_mut(&tag.root) {
-                    valid.remove(&id);
-                    if valid.is_empty() {
-                        self.valid_by_root.remove(&tag.root);
-                    }
-                }
+            if let Some(parent) = self.free_tag(id) {
+                self.free_unheld(parent);
             }
         }
     }
@@ -491,7 +617,7 @@ impl Engine {
         self.report_lost_lineage(var.name, origin, site);
 
         let tag_id = self.fresh_root(var.metadata(site.clone()), false);
-        self.frames.current().track(slot, tag_id);
+        self.track(false, slot, tag_id);
         tag_id
     }
 
@@ -510,9 +636,7 @@ impl Engine {
         if let Some(&root) = self.frames.top().roots.get(&loc.local) {
             self.write_tag(root, loc.path, &site);
         }
-        self.frames
-            .top()
-            .untrack_range(loc.local, loc.path, Origin { reason, location: site.location });
+        self.untrack_range(loc.local, loc.path, Origin { reason, location: site.location });
     }
 
     /// `dst = &loc..`, covering `extent` of `loc` (`Range::ALL`: the same
@@ -580,10 +704,10 @@ impl Engine {
         match tag {
             Some(tag) if self.tags.contains_key(&tag) => {
                 self.escape(tag);
-                self.heap.insert(addr, HeapEntry { tag, value });
+                self.heap_insert(addr, HeapEntry { tag, value });
             }
             _ => {
-                self.heap.remove(&addr);
+                self.heap_remove(addr);
             }
         }
     }
@@ -591,10 +715,10 @@ impl Engine {
     pub fn heap_copy(&mut self, dst_addr: usize, src_addr: usize, value: usize, _site: Site) {
         match self.heap_lookup(src_addr, value) {
             Entry::Current(tag) => {
-                self.heap.insert(dst_addr, HeapEntry { tag, value });
+                self.heap_insert(dst_addr, HeapEntry { tag, value });
             }
             _ => {
-                self.heap.remove(&dst_addr);
+                self.heap_remove(dst_addr);
             }
         }
     }
@@ -613,7 +737,7 @@ impl Engine {
         let rel = |p: Path| dst.path.join(p.suffix_after(src.path));
         if tracked.is_empty() && origins.is_empty() {
             if let Some(origin) = fallback {
-                self.frames.top().untrack_range(dst.local, dst.path, origin);
+                self.untrack_range(dst.local, dst.path, origin);
             }
             return;
         }
@@ -671,14 +795,10 @@ impl Engine {
         if let Some(&root) = self.frames.top().roots.get(&dst.local) {
             self.write_tag(root, dst.path, &site);
         }
-        self.frames.top().untrack_range(
-            dst.local,
-            dst.path,
-            Origin { reason: Reason::Assign, location: site.location },
-        );
+        self.untrack_range(dst.local, dst.path, Origin { reason: Reason::Assign, location: site.location });
         let id = self.fresh_root(dst.metadata(site), true);
         self.escape(id);
-        self.frames.top().track(dst.slot(), id);
+        self.track(true, dst.slot(), id);
     }
 
     pub fn fresh_ptr_ptr(&mut self, dst: NamedLocal, addr: usize, inner_value: usize, site: Site) {
@@ -686,7 +806,7 @@ impl Engine {
         self.fresh_ptr(dst, site);
         let inner = self.fresh_root(metadata, true);
         self.escape(inner);
-        self.heap.insert(addr, HeapEntry { tag: inner, value: inner_value });
+        self.heap_insert(addr, HeapEntry { tag: inner, value: inner_value });
     }
 
     pub fn foreign_ret(&mut self, dst: NamedLocal, site: Site) {
@@ -701,10 +821,10 @@ impl Engine {
             self.heap.range(src..src.saturating_add(n)).map(|(a, e)| (a - src, *e)).collect();
         let stale: Vec<usize> = self.heap.range(dst..dst.saturating_add(n)).map(|(a, _)| *a).collect();
         for addr in stale {
-            self.heap.remove(&addr);
+            self.heap_remove(addr);
         }
         for (off, entry) in moved {
-            self.heap.insert(dst + off, entry);
+            self.heap_insert(dst + off, entry);
         }
     }
 
@@ -720,7 +840,7 @@ impl Engine {
         if entry.value == value {
             return Entry::Current(entry.tag);
         }
-        self.heap.remove(&addr);
+        self.heap_remove(addr);
         Entry::Stale
     }
 

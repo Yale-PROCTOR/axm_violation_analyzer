@@ -64,11 +64,15 @@ impl<T: Copy> PerLocal<T> {
             .map(|(_, v)| *v)
     }
 
-    pub(super) fn insert(&mut self, slot: Slot, value: T) {
+    /// Sets the entry of `slot`; returns the value it replaced.
+    pub(super) fn insert(&mut self, slot: Slot, value: T) -> Option<T> {
         let entries = self.map.entry(slot.local).or_default();
         match entries.iter_mut().find(|(p, _)| *p == slot.path) {
-            Some(entry) => entry.1 = value,
-            None => entries.push((slot.path, value)),
+            Some(entry) => Some(std::mem::replace(&mut entry.1, value)),
+            None => {
+                entries.push((slot.path, value));
+                None
+            }
         }
     }
 
@@ -81,14 +85,27 @@ impl<T: Copy> PerLocal<T> {
         }
     }
 
-    // Drop every entry at or below the specified path
-    pub(super) fn remove_under(&mut self, local: Local, path: Path) {
+    // Drop every entry at or below the specified path; returns their values.
+    pub(super) fn remove_under(&mut self, local: Local, path: Path) -> Vec<T> {
+        let mut removed = Vec::new();
         if let Some(entries) = self.map.get_mut(&local) {
-            entries.retain(|(p, _)| !path.is_prefix_of(*p));
+            entries.retain(|(p, v)| {
+                let keep = !path.is_prefix_of(*p);
+                if !keep {
+                    removed.push(*v);
+                }
+                keep
+            });
             if entries.is_empty() {
                 self.map.remove(&local);
             }
         }
+        removed
+    }
+
+    /// Every value, of every local.
+    pub(super) fn values(&self) -> Vec<T> {
+        self.map.values().flatten().map(|(_, v)| *v).collect()
     }
 
     pub(super) fn contains_local(&self, local: Local) -> bool {
@@ -133,15 +150,28 @@ impl Frame {
         }
     }
 
-    pub(super) fn track(&mut self, slot: Slot, tag: TagId) {
+    /// Returns the tag `slot` held before, which the caller releases
+    /// (`Engine::track`).
+    pub(super) fn track(&mut self, slot: Slot, tag: TagId) -> Option<TagId> {
         self.origins.remove(slot);
-        self.shadow.insert(slot, tag);
+        self.shadow.insert(slot, tag)
     }
 
-    pub(super) fn untrack_range(&mut self, local: Local, path: Path, origin: Origin) {
-        self.shadow.remove_under(local, path);
+    /// Returns the tags the range held, which the caller releases
+    /// (`Engine::untrack_range`).
+    #[must_use]
+    pub(super) fn untrack_range(&mut self, local: Local, path: Path, origin: Origin) -> Vec<TagId> {
+        let removed = self.shadow.remove_under(local, path);
         self.origins.remove_under(local, path);
         self.origins.insert(Slot { local, path }, origin);
+        removed
+    }
+
+    /// The tags this frame's entries hold (`shadow` and `roots`).
+    pub(super) fn held(&self) -> Vec<TagId> {
+        let mut held = self.shadow.values();
+        held.extend(self.roots.values().copied());
+        held
     }
 
     pub(super) fn has_local(&self, local: Local) -> bool {

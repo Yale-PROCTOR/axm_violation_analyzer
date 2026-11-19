@@ -68,6 +68,13 @@ pub struct Tag {
     /// Id of the frame the tag was created in (names temporaries, see
     /// `Engine::named_ancestor`).
     pub(super) frame: u64,
+    /// Frame entries (`shadow`, `roots`) and shadow-memory entries (`heap`)
+    /// holding this tag. At zero, nothing can access the tag any more: it
+    /// only links its children to its parent (`Engine::lineage` skips it).
+    pub(super) holds: u32,
+    /// Child tags whose `parent` is this tag. A tag is freed once both
+    /// counts are zero.
+    pub(super) children: u32,
 }
 
 impl Tag {
