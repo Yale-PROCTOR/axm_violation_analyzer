@@ -44,6 +44,13 @@ pub struct Engine {
     /// root, and an invalidated tag never becomes valid again, so this is the
     /// complete set of candidates for invalidation.
     valid_by_root: FastMap<TagId, FastSet<TagId>>,
+    /// The valid tags of each root that a read can still affect: those
+    /// written through (a read invalidates them) and those no read has
+    /// marked yet (`foreign_read`). A read scans this set, not the valid
+    /// one: a tag already marked and never written is left unchanged by any
+    /// read, and a root can hold thousands of them (pointers into one buffer
+    /// kept in memory; issue 5, changes.md 21).
+    watched_by_root: FastMap<TagId, FastSet<TagId>>,
     frames: Frames,
     /// Violations detected since the last `take_violations`.
     violations: Vec<Violation>,
@@ -78,6 +85,7 @@ impl Engine {
             next_tag_id: TagId::default(),
             tags: FastMap::default(),
             valid_by_root: FastMap::default(),
+            watched_by_root: FastMap::default(),
             frames: Frames::new(),
             violations: Vec::new(),
             lost_lineage: Vec::new(),
@@ -117,6 +125,7 @@ impl Engine {
         }
         if tag.is_valid() {
             self.valid_by_root.entry(tag.root).or_default().insert(tag_id);
+            self.watched_by_root.entry(tag.root).or_default().insert(tag_id);
         }
         self.tags.insert(tag_id, tag);
         self.root_frame(on_top).owned.insert(tag_id);
@@ -281,6 +290,7 @@ impl Engine {
                 self.valid_by_root.remove(&tag.root);
             }
         }
+        self.unwatch(tag.root, tag_id);
         let parent = tag.parent?;
         let parent_tag = self.tags.get_mut(&parent)?;
         parent_tag.children = parent_tag.children.saturating_sub(1);
@@ -442,9 +452,11 @@ impl Engine {
         let mut invalid_tags = Vec::new();
         let mut to_mark = Vec::new();
 
-        if let Some(valid) = self.valid_by_root.get_mut(&root) {
+        // Each watched tag the read reaches leaves the watched set: a written
+        // one is invalidated, an unwritten one is marked.
+        if let Some(watched) = self.watched_by_root.get_mut(&root) {
             let tags = &self.tags;
-            valid.retain(|id| {
+            watched.retain(|id| {
                 if lineage.contains(id) {
                     return true;
                 }
@@ -452,17 +464,26 @@ impl Engine {
                     Some(t) if t.path.overlaps(accessed) => {
                         if t.written {
                             invalid_tags.push(*id);
-                            false
-                        } else {
-                            if t.foreign_read.is_none() {
-                                to_mark.push(*id);
-                            }
-                            true
+                        } else if t.foreign_read.is_none() {
+                            to_mark.push(*id);
                         }
+                        false
                     }
-                    _ => true,
+                    Some(_) => true,
+                    None => false,
                 }
             });
+            if watched.is_empty() {
+                self.watched_by_root.remove(&root);
+            }
+        }
+        if let Some(valid) = self.valid_by_root.get_mut(&root) {
+            for id in &invalid_tags {
+                valid.remove(id);
+            }
+            if valid.is_empty() {
+                self.valid_by_root.remove(&root);
+            }
         }
 
         for id in invalid_tags {
@@ -518,14 +539,29 @@ impl Engine {
         }
 
         for id in invalid_tags {
+            self.unwatch(root, id);
             if let Some(other) = self.tags.get_mut(&id) {
                 other.invalidate(metadata.clone(), site.clone());
             }
         }
 
+        // Written through: a read through another pointer now invalidates
+        // them, so they are watched again.
         for id in lineage {
             if let Some(t) = self.tags.get_mut(&id) {
                 t.written = true;
+                if t.is_valid() {
+                    self.watched_by_root.entry(t.root).or_default().insert(id);
+                }
+            }
+        }
+    }
+
+    fn unwatch(&mut self, root: TagId, tag_id: TagId) {
+        if let Some(watched) = self.watched_by_root.get_mut(&root) {
+            watched.remove(&tag_id);
+            if watched.is_empty() {
+                self.watched_by_root.remove(&root);
             }
         }
     }
@@ -902,6 +938,7 @@ impl Engine {
         }
 
         let by = Metadata { name: "free", from: "free", site: site.clone() };
+        self.watched_by_root.remove(&root);
         let victims: Vec<TagId> = self
             .valid_by_root
             .remove(&root)
