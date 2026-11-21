@@ -234,9 +234,9 @@ impl Engine {
 
     /// `derive` into the frame at `index` (an address-taken pointer local of
     /// a caller, assigned through memory): the child is that frame's.
-    fn derive_in(&mut self, index: usize, src_id: TagId, dst: &NamedLocal, site: Site) {
+    fn derive_in(&mut self, index: usize, src_id: TagId, dst: &NamedLocal, site: Site) -> Option<TagId> {
         if !self.tags.contains_key(&src_id) {
-            return;
+            return None;
         }
         let frame_id = self.frames.at(index).id;
         let src = &self.tags[&src_id];
@@ -261,6 +261,7 @@ impl Engine {
         if let Some(replaced) = self.frames.at(index).track(dst.slot(), id) {
             self.release(replaced);
         }
+        Some(id)
     }
 
     /// A frame entry or shadow-memory entry now holds `tag_id`.
@@ -897,7 +898,19 @@ impl Engine {
             return;
         };
         match stored {
-            Some(src) => self.derive_in(index, src, &local, site.clone()),
+            Some(src) => {
+                // The local and its address are one pointer: loads from the
+                // address must see the local's tag, not the stored one, or
+                // the two views are siblings and a write through one
+                // invalidates the other (issue 5, changes.md 25).
+                let Some(id) = self.derive_in(index, src, &local, site.clone()) else {
+                    return;
+                };
+                if let Some(value) = self.heap.get(&addr).map(|entry| entry.value) {
+                    self.escape(id);
+                    self.heap_insert(addr, HeapEntry { tag: id, value });
+                }
+            }
             None => {
                 let origin = Origin { reason: Reason::Assign, location: site.location };
                 let mut removed = Vec::new();
