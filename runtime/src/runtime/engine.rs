@@ -51,6 +51,10 @@ pub struct Engine {
     /// read, and a root can hold thousands of them (pointers into one buffer
     /// kept in memory; issue 5, changes.md 21).
     watched_by_root: FastMap<TagId, FastSet<TagId>>,
+    /// Emptied sets of `valid_by_root` and `watched_by_root`, kept for the
+    /// next root: roots of locals come and go with every call, and each
+    /// would otherwise allocate and grow its sets (issue 5, changes.md 23).
+    set_pool: Vec<FastSet<TagId>>,
     frames: Frames,
     /// Violations detected since the last `take_violations`.
     violations: Vec<Violation>,
@@ -71,6 +75,8 @@ pub struct Engine {
     /// Shadow memory: the tag of each pointer value stored in memory, by the
     /// address it is stored at.
     heap: BTreeMap<usize, HeapEntry>,
+    /// Reused buffer for the tags a frame entry stops holding.
+    scratch: Vec<TagId>,
     /// Address-taken pointer locals (and pointer fields of locals), by
     /// address: the frame's id and the slot (`spill_ptr`). A pointer stored
     /// at such an address is the local's from then on, as if assigned to it
@@ -86,6 +92,7 @@ impl Engine {
             tags: FastMap::default(),
             valid_by_root: FastMap::default(),
             watched_by_root: FastMap::default(),
+            set_pool: Vec::new(),
             frames: Frames::new(),
             violations: Vec::new(),
             lost_lineage: Vec::new(),
@@ -93,6 +100,7 @@ impl Engine {
             reported_violations: FastSet::default(),
             reported_extents: FastSet::default(),
             heap: BTreeMap::new(),
+            scratch: Vec::new(),
             ptr_locals: BTreeMap::new(),
         }
     }
@@ -124,8 +132,9 @@ impl Engine {
             }
         }
         if tag.is_valid() {
-            self.valid_by_root.entry(tag.root).or_default().insert(tag_id);
-            self.watched_by_root.entry(tag.root).or_default().insert(tag_id);
+            let pool = &mut self.set_pool;
+            self.valid_by_root.entry(tag.root).or_insert_with(|| pool.pop().unwrap_or_default()).insert(tag_id);
+            self.watched_by_root.entry(tag.root).or_insert_with(|| pool.pop().unwrap_or_default()).insert(tag_id);
         }
         self.tags.insert(tag_id, tag);
         self.root_frame(on_top).owned.insert(tag_id);
@@ -287,7 +296,8 @@ impl Engine {
         if let Some(valid) = self.valid_by_root.get_mut(&tag.root) {
             valid.remove(&tag_id);
             if valid.is_empty() {
-                self.valid_by_root.remove(&tag.root);
+                let set = self.valid_by_root.remove(&tag.root);
+                self.recycle_set(set);
             }
         }
         self.unwatch(tag.root, tag_id);
@@ -308,9 +318,13 @@ impl Engine {
 
     /// `Frame::untrack_range` on the top frame, releasing the tags it held.
     fn untrack_range(&mut self, local: Local, path: Path, origin: Origin) {
-        for id in self.frames.top().untrack_range(local, path, origin) {
+        let mut removed = std::mem::take(&mut self.scratch);
+        self.frames.top().untrack_range(local, path, origin, &mut removed);
+        for &id in &removed {
             self.release(id);
         }
+        removed.clear();
+        self.scratch = removed;
     }
 
     fn heap_insert(&mut self, addr: usize, entry: HeapEntry) {
@@ -474,7 +488,8 @@ impl Engine {
                 }
             });
             if watched.is_empty() {
-                self.watched_by_root.remove(&root);
+                let set = self.watched_by_root.remove(&root);
+                self.recycle_set(set);
             }
         }
         if let Some(valid) = self.valid_by_root.get_mut(&root) {
@@ -482,7 +497,8 @@ impl Engine {
                 valid.remove(id);
             }
             if valid.is_empty() {
-                self.valid_by_root.remove(&root);
+                let set = self.valid_by_root.remove(&root);
+                self.recycle_set(set);
             }
         }
 
@@ -551,7 +567,8 @@ impl Engine {
             if let Some(t) = self.tags.get_mut(&id) {
                 t.written = true;
                 if t.is_valid() {
-                    self.watched_by_root.entry(t.root).or_default().insert(id);
+                    let pool = &mut self.set_pool;
+                    self.watched_by_root.entry(t.root).or_insert_with(|| pool.pop().unwrap_or_default()).insert(id);
                 }
             }
         }
@@ -561,7 +578,19 @@ impl Engine {
         if let Some(watched) = self.watched_by_root.get_mut(&root) {
             watched.remove(&tag_id);
             if watched.is_empty() {
-                self.watched_by_root.remove(&root);
+                let set = self.watched_by_root.remove(&root);
+                self.recycle_set(set);
+            }
+        }
+    }
+
+    /// Keeps an emptied per-root set for reuse (`set_pool`), unless it grew
+    /// large: clearing costs its capacity.
+    fn recycle_set(&mut self, set: Option<FastSet<TagId>>) {
+        if let Some(mut set) = set {
+            if self.set_pool.len() < 1024 && set.capacity() <= 64 {
+                set.clear();
+                self.set_pool.push(set);
             }
         }
     }
@@ -662,15 +691,16 @@ impl Engine {
 
     /// Releases what the popped `frame`'s entries held, then frees the tags
     /// it still owns.
-    fn free_frame(&mut self, frame: Frame) {
+    fn free_frame(&mut self, mut frame: Frame) {
         for id in frame.held() {
             self.release(id);
         }
-        for id in frame.owned {
+        for id in frame.owned.drain() {
             if let Some(parent) = self.free_tag(id) {
                 self.free_unheld(parent);
             }
         }
+        self.frames.recycle(frame);
     }
 }
 
@@ -857,7 +887,9 @@ impl Engine {
             Some(src) => self.derive_in(index, src, &local, site.clone()),
             None => {
                 let origin = Origin { reason: Reason::Assign, location: site.location };
-                for id in self.frames.at(index).untrack_range(local.local, local.path, origin) {
+                let mut removed = Vec::new();
+                self.frames.at(index).untrack_range(local.local, local.path, origin, &mut removed);
+                for id in removed {
                     self.release(id);
                 }
             }

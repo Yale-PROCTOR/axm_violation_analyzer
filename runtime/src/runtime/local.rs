@@ -10,6 +10,11 @@ impl Local {
     pub fn new(local: u32) -> Self {
         Self(local)
     }
+
+    /// The local's MIR index: dense from 0 in each body.
+    pub(super) fn index(self) -> usize {
+        self.0 as usize
+    }
 }
 
 // A tracked storage location, e.g. (sub-)place of a local named by a field path
