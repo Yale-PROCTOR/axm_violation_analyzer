@@ -2,7 +2,7 @@ use super::frames::{CalleeKind, Frame, Frames};
 use super::hash::{FastMap, FastSet};
 use super::local::{Local, Metadata, NamedLocal, Site, Slot, TEMP};
 use super::path::Path;
-use super::tag::{Range, Tag, TagId};
+use super::tag::{Range, Tag, TagId, Tags};
 use super::violation::{ActionKind, LostLineage, Origin, Reason, Violation};
 use std::collections::{BTreeMap, HashSet};
 use std::panic::Location;
@@ -38,8 +38,7 @@ type Cause = (
 );
 
 pub struct Engine {
-    next_tag_id: TagId,
-    tags: FastMap<TagId, Tag>,
+    tags: Tags,
     /// Valid tags of each root. A write can only invalidate tags sharing its
     /// root, and an invalidated tag never becomes valid again, so this is the
     /// complete set of candidates for invalidation.
@@ -77,6 +76,8 @@ pub struct Engine {
     heap: BTreeMap<usize, HeapEntry>,
     /// Reused buffer for the tags a frame entry stops holding.
     scratch: Vec<TagId>,
+    /// Reused buffer for `lineage`.
+    lineage_buf: Vec<TagId>,
     /// Address-taken pointer locals (and pointer fields of locals), by
     /// address: the frame's id and the slot (`spill_ptr`). A pointer stored
     /// at such an address is the local's from then on, as if assigned to it
@@ -88,8 +89,7 @@ pub struct Engine {
 impl Engine {
     pub fn new() -> Self {
         Self {
-            next_tag_id: TagId::default(),
-            tags: FastMap::default(),
+            tags: Tags::new(),
             valid_by_root: FastMap::default(),
             watched_by_root: FastMap::default(),
             set_pool: Vec::new(),
@@ -101,6 +101,7 @@ impl Engine {
             reported_extents: FastSet::default(),
             heap: BTreeMap::new(),
             scratch: Vec::new(),
+            lineage_buf: Vec::new(),
             ptr_locals: BTreeMap::new(),
         }
     }
@@ -119,7 +120,7 @@ impl Engine {
     /// The tag starts with no holder: the caller must hold it (`track`,
     /// `roots`, `heap_insert`) or it stays until its frame is freed.
     fn register_tag(&mut self, mut tag: Tag, set_root: bool, on_top: bool) -> TagId {
-        let tag_id = self.next_tag_id.next();
+        let tag_id = self.tags.alloc_id();
 
         if set_root {
             tag.root = tag_id;
@@ -137,7 +138,16 @@ impl Engine {
             self.watched_by_root.entry(tag.root).or_insert_with(|| pool.pop().unwrap_or_default()).insert(tag_id);
         }
         self.tags.insert(tag_id, tag);
-        self.root_frame(on_top).owned.insert(tag_id);
+        let tags = &self.tags;
+        let frame = if on_top { self.frames.top() } else { self.frames.current() };
+        frame.owned.insert(tag_id);
+        // Tags freed early stay in `owned` (`free_unheld`); compact it when
+        // it has doubled since the last time, so it stays proportional to
+        // the frame's live tags.
+        if frame.owned.len() >= frame.compact_owned_at {
+            frame.owned.retain(|id| tags.contains_key(id));
+            frame.compact_owned_at = (2 * frame.owned.len()).max(64);
+        }
         tag_id
     }
 
@@ -280,11 +290,9 @@ impl Engine {
                 Some(tag) if tag.holds == 0 && tag.children == 0 => {}
                 _ => return,
             }
-            for frame in self.frames.iter_mut().rev() {
-                if frame.owned.remove(&id) {
-                    break;
-                }
-            }
+            // Left in its frame's `owned`: a freed id never names a live tag
+            // again (`TagId`), `free_frame` skips it, and `register_tag`
+            // compacts `owned` as it grows.
             next = self.free_tag(id);
         }
     }
@@ -363,12 +371,15 @@ impl Engine {
     /// `tag_id` and its ancestors that something still holds. An ancestor
     /// nothing holds cannot be accessed again: its child is relinked to its
     /// parent, and it is freed once no child needs it (issue 4, P1).
-    fn lineage(&mut self, tag_id: TagId) -> FastSet<TagId> {
-        let mut lineage = FastSet::default();
+    /// Collected into a reused buffer (`lineage_buf`): lineages are short,
+    /// so a linear `contains` beats hashing, and nothing is allocated.
+    fn lineage(&mut self, tag_id: TagId) -> Vec<TagId> {
+        let mut lineage = std::mem::take(&mut self.lineage_buf);
+        lineage.clear();
         let mut cur = tag_id;
-        lineage.insert(cur);
+        lineage.push(cur);
         while let Some(parent) = self.live_parent(cur) {
-            lineage.insert(parent);
+            lineage.push(parent);
             cur = parent;
         }
         lineage
@@ -492,6 +503,7 @@ impl Engine {
                 self.recycle_set(set);
             }
         }
+        self.lineage_buf = lineage;
         if let Some(valid) = self.valid_by_root.get_mut(&root) {
             for id in &invalid_tags {
                 valid.remove(id);
@@ -563,7 +575,7 @@ impl Engine {
 
         // Written through: a read through another pointer now invalidates
         // them, so they are watched again.
-        for id in lineage {
+        for &id in &lineage {
             if let Some(t) = self.tags.get_mut(&id) {
                 t.written = true;
                 if t.is_valid() {
@@ -572,6 +584,7 @@ impl Engine {
                 }
             }
         }
+        self.lineage_buf = lineage;
     }
 
     fn unwatch(&mut self, root: TagId, tag_id: TagId) {

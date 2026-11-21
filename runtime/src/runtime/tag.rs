@@ -3,14 +3,90 @@ use std::panic::Location;
 use super::local::{Metadata, Site};
 use super::path::Path;
 
+/// A tag's slot in `Tags` (low 32 bits) and the slot's generation (high 32
+/// bits, from 1). A freed slot's next tag has the next generation, so a stale
+/// id never names a live tag. `TagId::default()` names none.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TagId(u64);
 
 impl TagId {
-    pub(super) fn next(&mut self) -> Self {
-        let current = *self;
-        self.0 += 1;
-        current
+    fn new(index: u32, generation: u32) -> Self {
+        Self(((generation as u64) << 32) | index as u64)
+    }
+
+    fn index(self) -> usize {
+        (self.0 & 0xffff_ffff) as usize
+    }
+
+    fn generation(self) -> u32 {
+        (self.0 >> 32) as u32
+    }
+}
+
+/// The live tags, in a slab indexed by `TagId` (issue 5, changes.md 24): a
+/// lookup is an array index, and tags come and go without hashing.
+pub(super) struct Tags {
+    slots: Vec<(u32, Option<Tag>)>,
+    free: Vec<u32>,
+}
+
+impl Tags {
+    pub(super) fn new() -> Self {
+        Self { slots: Vec::new(), free: Vec::new() }
+    }
+
+    /// A fresh id, for `insert`.
+    pub(super) fn alloc_id(&mut self) -> TagId {
+        match self.free.pop() {
+            Some(index) => TagId::new(index, self.slots[index as usize].0),
+            None => {
+                self.slots.push((1, None));
+                TagId::new((self.slots.len() - 1) as u32, 1)
+            }
+        }
+    }
+
+    pub(super) fn insert(&mut self, id: TagId, tag: Tag) {
+        let slot = &mut self.slots[id.index()];
+        debug_assert_eq!(slot.0, id.generation());
+        slot.1 = Some(tag);
+    }
+
+    pub(super) fn get(&self, id: &TagId) -> Option<&Tag> {
+        match self.slots.get(id.index())? {
+            (generation, tag) if *generation == id.generation() => tag.as_ref(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn get_mut(&mut self, id: &TagId) -> Option<&mut Tag> {
+        match self.slots.get_mut(id.index())? {
+            (generation, tag) if *generation == id.generation() => tag.as_mut(),
+            _ => None,
+        }
+    }
+
+    pub(super) fn contains_key(&self, id: &TagId) -> bool {
+        self.get(id).is_some()
+    }
+
+    pub(super) fn remove(&mut self, id: &TagId) -> Option<Tag> {
+        let slot = self.slots.get_mut(id.index())?;
+        if slot.0 != id.generation() {
+            return None;
+        }
+        let tag = slot.1.take()?;
+        slot.0 = slot.0.wrapping_add(1).max(1);
+        self.free.push(id.index() as u32);
+        Some(tag)
+    }
+}
+
+impl std::ops::Index<&TagId> for Tags {
+    type Output = Tag;
+
+    fn index(&self, id: &TagId) -> &Tag {
+        self.get(id).expect("tag is alive")
     }
 }
 

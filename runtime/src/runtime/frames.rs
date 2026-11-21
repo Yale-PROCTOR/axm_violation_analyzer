@@ -178,6 +178,8 @@ pub(super) struct Frame {
     pub shadow: PerLocal<TagId>,
     pub roots: Roots,
     pub owned: FastSet<TagId>,
+    /// `owned`'s size at which `Engine::register_tag` drops its freed ids.
+    pub compact_owned_at: usize,
     /// Why each slot without a `shadow` tag has none.
     pub origins: PerLocal<Origin>,
     /// Callee of the call that pushed this frame.
@@ -197,6 +199,7 @@ impl Frame {
             shadow: PerLocal::new(),
             roots: Roots::new(),
             owned: FastSet::default(),
+            compact_owned_at: 64,
             origins: PerLocal::new(),
             callee,
             pending,
@@ -232,6 +235,7 @@ impl Frame {
         self.shadow.clear();
         self.roots.clear();
         self.owned.clear();
+        self.compact_owned_at = 64;
         self.origins.clear();
         self.callee = callee;
         self.pending = pending;
@@ -294,10 +298,14 @@ impl Frames {
     }
 
     /// A popped frame, done with (`Engine::free_frame`), kept for reuse.
-    pub(super) fn recycle(&mut self, frame: Frame) {
-        // A frame whose owned set grew large is dropped: clearing a large
-        // hash set costs its capacity on every reuse.
-        if self.pool.len() < POOL_SIZE && frame.owned.capacity() <= 256 {
+    pub(super) fn recycle(&mut self, mut frame: Frame) {
+        // An owned set that grew large is replaced, not kept: clearing a
+        // large hash set costs its capacity on every reuse. The rest of the
+        // frame is kept, so its slot maps are not allocated again.
+        if self.pool.len() < POOL_SIZE {
+            if frame.owned.capacity() > 256 {
+                frame.owned = FastSet::default();
+            }
             self.pool.push(frame);
         }
     }
