@@ -113,6 +113,7 @@ pub struct OffsetRewriter<'tcx, 'a> {
     ptr_copy: DefId,
     slot_copy: DefId,
     store_ptr: DefId,
+    spill_ptr: DefId,
     load_ptr: DefId,
     heap_copy: DefId,
     fresh_ptr: DefId,
@@ -149,6 +150,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             ptr_copy: resolve("axm_ptr_copy"),
             slot_copy: resolve("axm_slot_copy"),
             store_ptr: resolve("axm_store_ptr"),
+            spill_ptr: resolve("axm_spill_ptr"),
             load_ptr: resolve("axm_load_ptr"),
             heap_copy: resolve("axm_heap_copy"),
             fresh_ptr: resolve("axm_fresh_ptr"),
@@ -844,7 +846,9 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         }
     }
 
-    // After dst was assigned, mirror its pointer leaves into the heap shadow if the local's address is taken
+    // After dst was assigned, mirror its pointer leaves into the heap shadow if the local's address is taken.
+    // `spill_ptr` also tells the runtime the address is the local's, so that a pointer stored there
+    // through memory becomes the local's (discipline_repair issue_5, changes.md 15).
     fn spill(&self, dst: &PlaceKey<'tcx>, span: Span, sites: &mut HookSites<'tcx>) {
         if dst.deref.is_some() || !self.address_taken.contains(&dst.local) {
             return;
@@ -852,7 +856,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
         for leaf in &self.thin_ptr_leaves(dst.ty) {
             let k = dst.at(self.tcx, leaf);
             sites.push_after(self.mixed(
-                self.store_ptr,
+                self.spill_ptr,
                 vec![HookArg::Addr(k.place), HookArg::Value(k.place), self.parg(&k, None)],
                 span,
             ));
@@ -870,7 +874,7 @@ impl<'tcx, 'a> OffsetRewriter<'tcx, 'a> {
             for leaf in &self.thin_ptr_leaves(key.ty) {
                 let k = key.at(self.tcx, leaf);
                 sites.push(self.mixed(
-                    self.store_ptr,
+                    self.spill_ptr,
                     vec![HookArg::Addr(k.place), HookArg::Value(k.place), self.parg(&k, None)],
                     self.body.span,
                 ));

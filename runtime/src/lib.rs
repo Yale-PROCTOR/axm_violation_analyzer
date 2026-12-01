@@ -76,6 +76,16 @@ pub fn store_ptr(addr: usize, value: usize, src: PlaceArg) {
     with_engine(|engine| engine.store_ptr(addr, value, src, site));
 }
 
+/// `store_ptr` of an address-taken pointer local to its own address (the
+/// instrumenter's `spill`): the address is the local's from now on.
+#[track_caller]
+#[rustc_diagnostic_item = "axm_spill_ptr"]
+pub fn spill_ptr(addr: usize, value: usize, src: PlaceArg) {
+    let site = Site::get_site();
+    let src = NamedLocal::from_raw(src);
+    with_engine(|engine| engine.spill_ptr(addr, value, src, site));
+}
+
 #[track_caller]
 #[rustc_diagnostic_item = "axm_load_ptr"]
 pub fn load_ptr(dst: PlaceArg, addr: usize, value: usize) {
